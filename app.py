@@ -13,7 +13,7 @@ import inspect
 import unicodedata
 import gdown
 import holidays
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 
 # ===========================================================
 # CONFIGURACIÓN DE PÁGINA Y TEMA CORPORATIVO (BDI CONSULTORA)
@@ -852,6 +852,193 @@ def leer_eventos(firma):
                         "Subí un «eventos.xlsx» con columnas fecha, titulo y canal para "
                         "poder marcar los días en el gráfico."))
     return pd.DataFrame(columns=['fecha', 'dia', 'titulo', 'canal']), log
+
+# ===========================================================
+# CAPA 2 BIS · LECTURA EN VIVO POR LA API DE WHATICKET
+# ===========================================================
+# Qué se puede y qué no, leído de la especificación OpenAPI 1.0.0:
+#
+#   SÍ se puede                        Endpoint
+#   · etiquetas por contacto           GET /contacts   (tags completas, filtro de fecha)
+#   · qué línea y qué asesor           GET /tickets    (connectionExternalId, userId)
+#   · cuándo escribió cada contacto    GET /tickets    (createdAt)
+#   · ausencias del equipo             GET /reports/away-periods
+#   · agregados oficiales              GET /reports/conversations
+#
+#   NO se puede
+#   · tiempos de primera respuesta y de resolución  → no están en ningún endpoint
+#   · el conversationId real (un ticket que reabre son varias conversaciones)
+#   · isNewContact / startedByContact / resolvedByInactivity
+#
+# Por eso esto NO reemplaza el Excel: alimenta el análisis COMERCIAL, que se
+# calcula por contacto, etiqueta, línea y fecha. Todo lo de velocidad y SLA de
+# asesores sigue saliendo de las planillas.
+#
+# La API devuelve las etiquetas como lista de objetos; acá se arman como el
+# string separado por comas que ya usa el resto del código, para poder
+# reutilizar procesar() y analizar_captacion() sin tocarlas.
+WK_BASE = "https://api.whaticket.com/api/v1"
+WK_TIMEOUT = 30
+WK_PAGINAS_MAX = 80          # tope duro: 80 páginas x 100 = 8.000 registros
+
+def wk_token():
+    """Token desde los secrets de Streamlit. Nunca desde el código ni el repo."""
+    try:
+        t = st.secrets.get("WHATICKET_TOKEN", "")
+    except Exception:
+        t = ""
+    return str(t).strip() or None
+
+def wk_get(path, params=None):
+    """Una llamada a la API. Devuelve (json, error_legible)."""
+    import requests
+    tok = wk_token()
+    if not tok:
+        return None, ("Falta `WHATICKET_TOKEN` en los secrets de la app. "
+                      "Agregalo en Settings → Secrets.")
+    try:
+        r = requests.get(f"{WK_BASE}{path}",
+                         headers={"Authorization": f"Bearer {tok}",
+                                  "Accept": "application/json"},
+                         params=params or {}, timeout=WK_TIMEOUT)
+    except Exception as e:
+        return None, f"No se pudo llegar a la API → {type(e).__name__}: {e}"
+    if r.status_code == 401:
+        return None, "El token no es válido o fue revocado (401)."
+    if r.status_code == 403:
+        return None, (f"El token no tiene permiso para `{path}` (403). "
+                      "Revisá el perfil asociado en Whaticket.")
+    if r.status_code == 429:
+        return None, "Demasiadas llamadas seguidas (429). Esperá un minuto."
+    if r.status_code >= 400:
+        return None, f"La API respondió {r.status_code} en `{path}`: {r.text[:200]}"
+    try:
+        return r.json(), None
+    except Exception:
+        return None, f"La respuesta de `{path}` no es JSON válido."
+
+@st.cache_data(ttl=600, show_spinner=False)
+def wk_me():
+    return wk_get("/me")
+
+@st.cache_data(ttl=600, show_spinner=False)
+def wk_catalogos():
+    """Nombres de conexiones y usuarios, para no mostrar uuids en pantalla."""
+    cx, e1 = wk_get("/connections")
+    us, e2 = wk_get("/users")
+    conex = {c['id']: c.get('name', c['id']) for c in (cx or {}).get('connections', [])}
+    usrs = {u['id']: u.get('name', u['id']) for u in (us or {}).get('users', [])}
+    return conex, usrs, [e for e in (e1, e2) if e]
+
+@st.cache_data(ttl=600, show_spinner="Trayendo contactos y etiquetas…")
+def wk_contactos(desde=None, hasta=None):
+    """Todos los contactos con sus etiquetas, paginando de a 100.
+
+    Las etiquetas se concatenan con coma para que queden idénticas a la columna
+    `tags` del Excel, y así todo el parseo que ya existe funciona igual.
+    """
+    filas, pagina, errores = [], 1, []
+    while pagina <= WK_PAGINAS_MAX:
+        p = {"pageNumber": pagina}
+        if desde:
+            p["dateFrom"] = str(desde)
+        if hasta:
+            p["dateTo"] = str(hasta)
+        datos, err = wk_get("/contacts", p)
+        if err:
+            errores.append(err)
+            break
+        lote = datos.get("contacts", [])
+        for c in lote:
+            filas.append({
+                "contactNumber": str(c.get("number") or "").strip(),
+                "contactName": c.get("name") or "Sin Nombre",
+                "contacto_creado": c.get("createdAt"),
+                "tags": ", ".join(t.get("name", "") for t in (c.get("tags") or [])
+                                  if t.get("name")),
+            })
+        if not datos.get("hasMore") or not lote:
+            break
+        pagina += 1
+    return pd.DataFrame(filas), errores
+
+@st.cache_data(ttl=600, show_spinner="Trayendo chats…")
+def wk_tickets(desde_iso):
+    """Chats paginados hacia atrás hasta cubrir el período pedido.
+
+    `/tickets` no tiene filtro de fecha: se pagina por cursor sobre `updatedAt`
+    descendente y se corta cuando ya pasamos la fecha de inicio. Por eso conviene
+    pedir ventanas cortas: para 30 días suelen alcanzar unas pocas páginas.
+    """
+    filas, cursor, errores, paginas = [], None, [], 0
+    corte = pd.to_datetime(desde_iso, utc=True, errors='coerce')
+    while paginas < WK_PAGINAS_MAX:
+        p = {"status": "open,pending,closed"}
+        if cursor:
+            p["cursorUpdatedAt"], p["cursorId"] = cursor
+        datos, err = wk_get("/tickets", p)
+        if err:
+            errores.append(err)
+            break
+        lote = datos.get("tickets", [])
+        if not lote:
+            break
+        for t in lote:
+            cont = t.get("contact") or {}
+            filas.append({
+                "ticketId": t.get("id"),
+                "contactNumber": str(cont.get("number") or "").strip(),
+                "contactName": cont.get("name") or "Sin Nombre",
+                "connectionId": t.get("connectionExternalId"),
+                "userId": t.get("userId"),
+                "createdAt": t.get("createdAt"),
+                "updatedAt": t.get("updatedAt"),
+                "status": t.get("status"),
+            })
+        paginas += 1
+        ult = lote[-1]
+        # El corte mira updatedAt porque es el orden del cursor; createdAt puede
+        # ser mucho más viejo en un chat que se reabrió hace poco.
+        if pd.notna(corte) and pd.to_datetime(ult.get("updatedAt"), utc=True,
+                                              errors='coerce') < corte:
+            break
+        if not datos.get("hasMore"):
+            break
+        cursor = (ult.get("updatedAt"), ult.get("id"))
+    if paginas >= WK_PAGINAS_MAX:
+        errores.append(f"Se cortó en {WK_PAGINAS_MAX} páginas ({WK_PAGINAS_MAX*100:,} chats). "
+                       "Pedí un período más corto.")
+    return pd.DataFrame(filas), errores
+
+def wk_armar_df(tickets, contactos, conex, usrs):
+    """Arma una tabla con la MISMA forma que el Excel, para que todo el
+    procesamiento que ya existe la consuma sin cambios.
+
+    Las columnas que la API no expone (tiempos de respuesta y resolución) quedan
+    vacías a propósito: es preferible un hueco declarado a un número inventado.
+    """
+    if tickets.empty:
+        return pd.DataFrame()
+    d = tickets.copy()
+    if not contactos.empty:
+        d = d.merge(contactos[["contactNumber", "tags"]].drop_duplicates("contactNumber"),
+                    on="contactNumber", how="left")
+    else:
+        d["tags"] = None
+    d["conversationId"] = d["ticketId"]       # un ticket = una conversación acá
+    d["chatId"] = d["ticketId"]
+    d["connection"] = d["connectionId"].map(conex).fillna(d["connectionId"])
+    d["user"] = d["userId"].map(usrs)
+    for c in ("firstSentMessageAt", "resolvedAt", "assignedAt", "leftChatbotAt",
+              "responseTime", "workingHoursResponseTime", "resolutionTime",
+              "workingHoursResolutionTime", "csat", "conversationTags",
+              "isNewContact", "startedByContact", "resolvedByInactivity",
+              "department", "queue"):
+        if c not in d.columns:
+            d[c] = np.nan
+    d["archivo_origen"] = "[API] Whaticket en vivo"
+    d["mes_archivo"] = None
+    return d
 
 def dias_habiles_efectivos(serie_fechas):
     """Días hábiles reales de los meses presentes, respetando meses parciales.
@@ -1913,7 +2100,424 @@ def _item(titulo, desc, fig, ancho='full', ratio=0.34, solo=False):
     return {'tipo': 'fig', 'titulo': titulo, 'desc': desc, 'obj': fig,
             'ancho': ancho, 'ratio': ratio, 'solo': solo}
 
-def figuras_asesores(d, linea, periodos_orden):
+# ===========================================================
+# COMPARACIÓN MES A MES · BLOQUE DE ASESORES
+# ===========================================================
+# Mirar el período completo de punta a punta esconde exactamente lo que hay que
+# gestionar: si el equipo mejoró o empeoró. Un FRT mediano de 18 minutos sobre
+# cuatro meses no dice nada; 24 en septiembre y 12 en octubre, sí.
+#
+# Cada métrica declara hacia dónde queda mejor. Sin eso, un gráfico de variación
+# pinta de verde una suba del FRT, que es justo lo contrario de una mejora.
+MAS_ES_MEJOR, MENOS_ES_MEJOR, NEUTRO = 'mas', 'menos', 'neutro'
+METRICAS_MES = [
+    ('Conversaciones',            'conv',    MAS_ES_MEJOR,   '{:,.0f}'),
+    ('Clientes atendidos',        'cont',    MAS_ES_MEJOR,   '{:,.0f}'),
+    ('Asesores activos',          'nases',   NEUTRO,         '{:,.0f}'),
+    ('Chats por cliente',         'cpc',     NEUTRO,         '{:,.2f}'),
+    ('Chats por día hábil',       'cpd',     NEUTRO,         '{:,.1f}'),
+    ('Chats por asesor y día',    'cpad',    NEUTRO,         '{:,.1f}'),
+    ('FRT mediano (min)',         'frt',     MENOS_ES_MEJOR, '{:,.0f}'),
+    ('FRT p90 (min)',             'frt90',   MENOS_ES_MEJOR, '{:,.0f}'),
+    ('Resolución mediana (min)',  'res',     MENOS_ES_MEJOR, '{:,.0f}'),
+    ('% resueltas dentro del día', 'mismodia', MAS_ES_MEJOR, '{:,.0f}%'),
+]
+COLOR_MEJORA, COLOR_EMPEORA, COLOR_IGUAL = '#157347', '#D6336C', '#8A9A93'
+
+def metricas_por_mes(d, periodos_orden=None):
+    """Matriz de indicadores por mes. Es la base de todas las comparaciones.
+
+    Los días hábiles se cuentan mes por mes: comparar un mes de 22 días hábiles
+    contra uno de 18 usando el total del período inflaría al más corto.
+    """
+    if d.empty or 'periodo' not in d.columns:
+        return pd.DataFrame()
+    filas = []
+    for mes, g in d.groupby('periodo'):
+        conv = g[COL_ID].nunique()
+        cont = g['contactNumber'].nunique()
+        dias = dias_habiles_efectivos(g['createdAt_dt']) or np.nan
+        nases = g['user'].nunique()
+        res = g['res_time_wh_min'].dropna()
+        filas.append({
+            'periodo': mes, 'conv': conv, 'cont': cont, 'nases': nases,
+            'cpc': conv / cont if cont else np.nan,
+            'cpd': conv / dias if dias else np.nan,
+            'cpad': conv / dias / nases if dias and nases else np.nan,
+            'frt': g['FRT_min'].median(),
+            'frt90': g['FRT_min'].quantile(0.9),
+            'res': res.median() if len(res) else np.nan,
+            'mismodia': (res <= MINUTOS_JORNADA).mean() * 100 if len(res) else np.nan,
+        })
+    m = pd.DataFrame(filas)
+    if periodos_orden:
+        orden = [p for p in periodos_orden if p in set(m['periodo'])]
+        m['__o'] = m['periodo'].map({p: i for i, p in enumerate(orden)})
+        m = m.sort_values('__o').drop(columns='__o')
+    else:
+        m = m.sort_values('periodo')
+    return m.reset_index(drop=True)
+
+def cobertura_del_mes(d_mes, mes):
+    """Qué parte del mes tiene datos: (es_parcial, hábiles con datos, hábiles del mes).
+
+    Sin este control, el mes en curso siempre parece un derrumbe. Con el export
+    del 11/11, noviembre mostraba −89% de conversaciones contra octubre: no es
+    una caída, es que faltan dos tercios del mes. Los indicadores por día sí
+    son comparables; los totales absolutos, no.
+    """
+    if d_mes.empty:
+        return True, 0, 0
+    try:
+        ini = pd.Timestamp(f"{mes[:7]}-01")
+    except Exception:
+        return False, 0, 0
+    fin_mes = ini + pd.offsets.MonthEnd(0)
+    ultimo = pd.to_datetime(d_mes['createdAt_dt']).max().normalize()
+    if pd.isna(ultimo):
+        return False, 0, 0
+    fer = feriados_np([ini.year])
+    habiles_mes = int(np.busday_count(ini.date(), (fin_mes + pd.Timedelta(days=1)).date(),
+                                      holidays=fer))
+    habiles_con = int(np.busday_count(ini.date(), (ultimo + pd.Timedelta(days=1)).date(),
+                                      holidays=fer))
+    return (habiles_con < habiles_mes), habiles_con, habiles_mes
+
+def _variacion(actual, previo, direccion):
+    """(texto, color, mejora) de la variación entre dos valores.
+
+    `mejora` es None cuando la métrica es neutra: ahí la variación se informa
+    pero no se juzga, porque más chats por cliente puede ser fricción o puede
+    ser interés, y el gráfico no tiene cómo saberlo.
+    """
+    if pd.isna(actual) or pd.isna(previo) or previo == 0:
+        return "sin base previa", COLOR_IGUAL, None
+    delta = actual - previo
+    pct = delta / abs(previo) * 100
+    if abs(pct) < 0.5:
+        return "igual que el mes previo", COLOR_IGUAL, None
+    if direccion == NEUTRO:
+        return f"{pct:+.0f}% vs mes previo", COLOR_IGUAL, None
+    mejora = (delta > 0) if direccion == MAS_ES_MEJOR else (delta < 0)
+    return (f"{pct:+.0f}% vs mes previo", COLOR_MEJORA if mejora else COLOR_EMPEORA, mejora)
+
+# Métricas que son un TOTAL del mes: en un mes incompleto no se pueden comparar
+# contra un mes entero. Las de ritmo (por día, por asesor) y las de tiempo sí.
+METRICAS_ABSOLUTAS = {'conv', 'cont'}
+
+def kpis_mes_comparado(matriz, mes, parcial=False):
+    """Los indicadores del mes elegido, cada uno con su variación."""
+    if matriz.empty or mes not in set(matriz['periodo']):
+        return []
+    i = matriz.index[matriz['periodo'] == mes][0]
+    act = matriz.loc[i]
+    prev = matriz.loc[i - 1] if i > 0 else None
+    out = []
+    for etiqueta, clave, direccion, fmt in METRICAS_MES:
+        v = act[clave]
+        valor = "s/d" if pd.isna(v) else fmt.format(v)
+        if prev is None:
+            out.append((etiqueta, valor, ("primer mes del histórico", COLOR_IGUAL)))
+        elif parcial and clave in METRICAS_ABSOLUTAS:
+            # Un total parcial contra un mes entero no es una caída, es un mes a medio
+            # terminar. Se informa el valor y se dice que no se puede comparar.
+            out.append((etiqueta, valor, ("mes incompleto · no comparable", COLOR_IGUAL)))
+        else:
+            txt, col, _ = _variacion(v, prev[clave], direccion)
+            out.append((etiqueta, valor, (txt, col)))
+    return out
+
+def meses_parciales(d, matriz):
+    """Qué meses del histórico están incompletos. El promedio los tiene que ignorar."""
+    if matriz.empty:
+        return set()
+    return {m for m in matriz['periodo']
+            if cobertura_del_mes(d[d['periodo'] == m], m)[0]}
+
+def fig_evolucion_destacada(matriz, mes, clave='conv', etiqueta="Conversaciones",
+                            para_pdf=False, parciales=None):
+    """Serie mensual con el mes elegido resaltado y el promedio como referencia.
+
+    Cada barra lleva su valor y su distancia al promedio, impresos: en el PDF no
+    hay hover y la referencia visual sola no permite cuantificar.
+    """
+    if matriz.empty:
+        return None
+    m = matriz.dropna(subset=[clave])
+    if m.empty:
+        return None
+    # El promedio se calcula SOLO con meses completos. Si entrara un mes a medio
+    # terminar, bajaría la referencia y todos los meses enteros parecerían
+    # mejores de lo que son.
+    parciales = parciales or set()
+    completos = m[~m['periodo'].isin(parciales)]
+    prom = (completos if not completos.empty else m)[clave].mean()
+    colores = ['#157347' if p == mes else
+               '#E8D9A8' if p in parciales else '#C6DED1' for p in m['periodo']]
+    textos = [f"<b>{v:,.0f}</b><br>" +
+              ("mes incompleto" if p in parciales else f"{(v/prom-1)*100:+.0f}% vs prom")
+              for v, p in zip(m[clave], m['periodo'])]
+    fig = go.Figure(go.Bar(
+        x=m['periodo'], y=m[clave], marker=dict(color=colores,
+                                                line=dict(color='#FFFFFF', width=1)),
+        text=textos, textposition='outside', cliponaxis=False,
+        textfont=dict(size=11 if para_pdf else 10, color='#1A252C'),
+        hovertemplate="%{x}<br>%{y:,.0f}<extra></extra>"))
+    fig.add_hline(y=prom, line=dict(color='#C9A227', width=2, dash='dash'))
+    nota = "" if completos.empty or len(completos) == len(m) else "<br>(meses completos)"
+    fig.add_annotation(x=1.0, xref='paper', y=prom,
+                       text=f"<b>Promedio {prom:,.0f}</b>{nota}",
+                       showarrow=False, xanchor='left', xshift=6, align='left',
+                       font=dict(size=11, color='#A8861F'))
+    fig.update_layout(
+        height=400, bargap=0.42,
+        title=dict(text=f"<b>{etiqueta} mes a mes</b>  ·  {mes} resaltado",
+                   font=dict(color='#0F5132', size=19), x=0.01, xanchor='left'),
+        xaxis=dict(title="", tickangle=-25, tickfont=dict(size=11), showgrid=False),
+        yaxis=dict(title=etiqueta, showgrid=True, gridcolor='#EEF3F0', zeroline=False,
+                   range=[0, m[clave].max() * 1.30]),
+        margin=dict(t=80, b=70, l=70, r=110), showlegend=False,
+        paper_bgcolor='#FFFFFF' if para_pdf else 'rgba(0,0,0,0)',
+        plot_bgcolor='rgba(0,0,0,0)',
+        font=dict(family='Inter, Segoe UI, sans-serif', color='#1A252C', size=12),
+        uniformtext=dict(minsize=9, mode='show'))
+    return fig
+
+def fig_variacion_metricas(matriz, mes, contra='anterior', para_pdf=False, parcial=False):
+    """Cuánto mejoró o empeoró cada indicador, con el color puesto por la
+    DIRECCIÓN de mejora y no por el signo.
+
+    Una suba del FRT es una suba, pero no es una mejora. Pintarla de verde
+    porque el número creció sería el error más caro de todo el reporte.
+    """
+    if matriz.empty or mes not in set(matriz['periodo']):
+        return None
+    i = matriz.index[matriz['periodo'] == mes][0]
+    act = matriz.loc[i]
+    if contra == 'anterior':
+        if i == 0:
+            return None
+        base, nombre_base = matriz.loc[i - 1], matriz.loc[i - 1, 'periodo']
+    else:
+        otros = matriz.drop(index=i)
+        if otros.empty:
+            return None
+        base, nombre_base = otros.mean(numeric_only=True), "el promedio del resto"
+
+    filas = []
+    for etiqueta, clave, direccion, fmt in METRICAS_MES:
+        a, b = act[clave], base[clave]
+        if pd.isna(a) or pd.isna(b) or b == 0:
+            continue
+        # En un mes incompleto los totales se dejan afuera del gráfico: una barra
+        # de −89% que solo refleja que faltan días arruina la lectura de todo el resto.
+        if parcial and clave in METRICAS_ABSOLUTAS:
+            continue
+        pct = (a - b) / abs(b) * 100
+        if direccion == NEUTRO:
+            col, juicio = COLOR_IGUAL, "sin dirección"
+        else:
+            mejora = (a > b) if direccion == MAS_ES_MEJOR else (a < b)
+            col = COLOR_MEJORA if mejora else COLOR_EMPEORA
+            juicio = "mejora" if mejora else "empeora"
+        filas.append({'m': etiqueta, 'pct': pct, 'col': col, 'juicio': juicio,
+                      'det': f"{fmt.format(a)} vs {fmt.format(b)}"})
+    if not filas:
+        return None
+    v = pd.DataFrame(filas).iloc[::-1]
+    tope = max(v['pct'].abs().max(), 1)
+    # Los dos valores que originan el porcentaje van en la etiqueta del eje, no
+    # sueltos en el lienzo: ahí quedan siempre pegados a su fila y no hay que
+    # estirar el eje para hacerles lugar. Un porcentaje sin los números que lo
+    # generan se lee mal cuando la base es chica.
+    v['etiqueta'] = [f"{m}<br><span style='font-size:9.5px;color:#8A9A93'>{d}</span>"
+                     for m, d in zip(v['m'], v['det'])]
+    fig = go.Figure(go.Bar(
+        y=v['etiqueta'], x=v['pct'], orientation='h',
+        marker=dict(color=v['col'], line=dict(color='#FFFFFF', width=1)),
+        text=[f"<b>{p:+.0f}%</b>" for p in v['pct']],
+        textposition='outside', cliponaxis=False,
+        textfont=dict(size=11 if para_pdf else 10),
+        hovertemplate="%{y}<br>%{x:+.1f}%<extra></extra>"))
+    fig.add_vline(x=0, line=dict(color='#8A9A93', width=1.2))
+    if parcial:
+        fig.add_annotation(x=0.5, xref='paper', y=1.045, yref='paper', showarrow=False,
+                           text="Mes incompleto: los totales quedan fuera, solo se comparan "
+                                "ritmos y tiempos",
+                           font=dict(size=10.5, color='#A8861F'))
+    fig.update_layout(
+        height=max(210 + 48 * len(v), 360), bargap=0.34,
+        title=dict(text=f"<b>Contra {nombre_base}</b>",
+                   font=dict(color='#0F5132', size=17), x=0.01, xanchor='left'),
+        xaxis=dict(title="Variación contra la base", range=[-tope * 1.45, tope * 1.45],
+                   zeroline=False, showgrid=True, gridcolor='#EEF3F0', ticksuffix='%'),
+        yaxis=dict(title="", tickfont=dict(size=11)),
+        margin=dict(t=92, b=62, l=200, r=30), showlegend=False,
+        paper_bgcolor='#FFFFFF' if para_pdf else 'rgba(0,0,0,0)',
+        plot_bgcolor='rgba(0,0,0,0)',
+        font=dict(family='Inter, Segoe UI, sans-serif', color='#1A252C', size=12),
+        uniformtext=dict(minsize=9, mode='show'))
+    return fig
+
+def fig_asesor_mes_vs_previo(d, mes, mes_previo, para_pdf=False):
+    """Volumen de cada asesor en el mes elegido contra el anterior.
+
+    Incluye a quien trabajó en cualquiera de los dos meses: si alguien dejó de
+    aparecer, ese cero es justamente el dato que hay que ver.
+    """
+    if d.empty or not mes_previo:
+        return None
+    act = d[d['periodo'] == mes].groupby('user')[COL_ID].nunique()
+    prev = d[d['periodo'] == mes_previo].groupby('user')[COL_ID].nunique()
+    todos = sorted(set(act.index) | set(prev.index))
+    if not todos:
+        return None
+    comp = pd.DataFrame({'Asesor': todos,
+                         'act': [int(act.get(a, 0)) for a in todos],
+                         'prev': [int(prev.get(a, 0)) for a in todos]})
+    comp = comp.sort_values('act', ascending=True)
+    fig = go.Figure()
+    fig.add_trace(go.Bar(
+        y=comp['Asesor'], x=comp['prev'], name=mes_previo, orientation='h',
+        marker=dict(color='#C6DED1', line=dict(color='#FFFFFF', width=1)),
+        text=comp['prev'], textposition='outside', cliponaxis=False,
+        textfont=dict(size=10), hovertemplate="%{y}<br>%{x} chats<extra></extra>"))
+    fig.add_trace(go.Bar(
+        y=comp['Asesor'], x=comp['act'], name=mes, orientation='h',
+        marker=dict(color='#157347', line=dict(color='#FFFFFF', width=1)),
+        text=comp['act'], textposition='outside', cliponaxis=False,
+        textfont=dict(size=10, color='#0F5132'),
+        hovertemplate="%{y}<br>%{x} chats<extra></extra>"))
+    tope = max(comp[['act', 'prev']].values.max(), 1)
+    for _, r in comp.iterrows():
+        if r['prev'] == 0:
+            txt, col = "nuevo", COLOR_MEJORA
+        elif r['act'] == 0:
+            txt, col = "sin actividad", COLOR_EMPEORA
+        else:
+            pct = (r['act'] - r['prev']) / r['prev'] * 100
+            txt = f"{pct:+.0f}%"
+            col = COLOR_MEJORA if pct > 0 else COLOR_EMPEORA if pct < 0 else COLOR_IGUAL
+        fig.add_annotation(x=tope * 1.16, y=r['Asesor'], text=f"<b>{txt}</b>",
+                           showarrow=False, xanchor='left', font=dict(size=11, color=col))
+    fig.update_layout(
+        barmode='group', height=max(190 + 52 * len(comp), 330), bargap=0.3, bargroupgap=0.1,
+        title=dict(text=f"<b>Cada asesor: {mes} contra {mes_previo}</b>",
+                   font=dict(color='#0F5132', size=19), x=0.01, xanchor='left'),
+        xaxis=dict(title="Conversaciones", range=[0, tope * 1.38], showgrid=True,
+                   gridcolor='#EEF3F0', zeroline=False),
+        yaxis=dict(title="", tickfont=dict(size=11.5)),
+        legend=dict(orientation='h', yanchor='top', y=-0.1, xanchor='center', x=0.5),
+        margin=dict(t=80, b=75, l=135, r=90),
+        paper_bgcolor='#FFFFFF' if para_pdf else 'rgba(0,0,0,0)',
+        plot_bgcolor='rgba(0,0,0,0)',
+        font=dict(family='Inter, Segoe UI, sans-serif', color='#1A252C', size=12),
+        uniformtext=dict(minsize=9, mode='show'))
+    return fig
+
+def tabla_metricas_meses(matriz, mes, parciales=None):
+    """Matriz indicador × mes, con el mes elegido marcado y el promedio al final.
+
+    El promedio se calcula solo sobre meses completos: un mes a medio terminar
+    arrastraría los totales hacia abajo y haría parecer que todos los meses
+    enteros estuvieron por encima de lo normal.
+    """
+    if matriz.empty:
+        return pd.DataFrame()
+    parciales = parciales or set()
+    completos = matriz[~matriz['periodo'].isin(parciales)]
+    base_prom = completos if not completos.empty else matriz
+    filas = []
+    for etiqueta, clave, direccion, fmt in METRICAS_MES:
+        fila = {'Indicador': etiqueta}
+        for _, r in matriz.iterrows():
+            cab = r['periodo']
+            if r['periodo'] in parciales:
+                cab += " (parcial)"
+            if r['periodo'] == mes:
+                cab = "\u25b8 " + cab
+            fila[cab] = "—" if pd.isna(r[clave]) else fmt.format(r[clave])
+        prom = base_prom[clave].mean()
+        fila['Promedio'] = "—" if pd.isna(prom) else fmt.format(prom)
+        filas.append(fila)
+    return pd.DataFrame(filas)
+
+def figuras_asesores_mensual(d_linea, linea, mes, periodos_orden):
+    """Bloque de asesores de UN mes, con todas sus comparaciones adelante."""
+    items = []
+    matriz = metricas_por_mes(d_linea, periodos_orden)
+    if matriz.empty or mes not in set(matriz['periodo']):
+        return items
+    i = matriz.index[matriz['periodo'] == mes][0]
+    mes_previo = matriz.loc[i - 1, 'periodo'] if i > 0 else None
+    parciales = meses_parciales(d_linea, matriz)
+    d_mes = d_linea[d_linea['periodo'] == mes]
+    dias = dias_habiles_efectivos(d_mes['createdAt_dt'])
+    parcial, hab_con, hab_mes = cobertura_del_mes(d_mes, mes)
+
+    base_txt = (f"Cada número se compara contra {mes_previo}. " if mes_previo
+                else "Es el primer mes del histórico, así que todavía no hay contra qué comparar. ")
+    aviso = ("" if not parcial else
+             f"ATENCIÓN: el mes está incompleto — hay datos de {hab_con} de los {hab_mes} "
+             f"días hábiles. Los totales no se pueden comparar contra un mes entero y se "
+             f"marcan como no comparables; los indicadores por día y los tiempos sí valen. ")
+    items.append({'tipo': 'kpis',
+                  'titulo': f"{mes} en números · {linea}",
+                  'desc': aviso + base_txt + f"Medido sobre {dias} días hábiles con datos, con "
+                          f"jornada de {HORARIO_TXT} hs. El color de la variación sigue la "
+                          "dirección de mejora de cada indicador, no el signo: una suba del "
+                          "FRT es una suba, pero no es una mejora.",
+                  'obj': kpis_mes_comparado(matriz, mes, parcial)})
+
+    f = fig_evolucion_destacada(matriz, mes, 'conv', "Conversaciones", para_pdf=True,
+                                parciales=parciales)
+    if f is not None:
+        items.append(_item(
+            f"Dónde se ubica {mes} en la serie",
+            "Volumen de cada mes del histórico, con el mes analizado resaltado y el promedio "
+            "del período como línea de referencia. Debajo de cada barra, su distancia al "
+            "promedio. Sirve para separar un mes flojo de una tendencia.", f, ratio=0.235))
+
+    f = fig_variacion_metricas(matriz, mes, 'anterior', para_pdf=True, parcial=parcial)
+    if f is not None:
+        items.append(_item(
+            f"Qué mejoró y qué empeoró respecto del mes anterior",
+            "Variación de cada indicador contra el mes previo. El verde es mejora y el rojo "
+            "retroceso según la dirección propia de cada métrica: en volumen conviene subir, "
+            "en tiempos de respuesta conviene bajar. Al lado de cada barra, los dos valores "
+            "absolutos que originan el porcentaje.", f, ancho='medio', ratio=1.05))
+
+    f = fig_variacion_metricas(matriz, mes, 'promedio', para_pdf=True, parcial=parcial)
+    if f is not None:
+        items.append(_item(
+            f"Cómo se compara {mes} contra el resto de los meses",
+            "La misma lectura, pero contra el promedio de todos los demás meses en vez del "
+            "mes anterior. Distingue un cambio puntual de una diferencia sostenida: un mes "
+            "puede mejorar contra el anterior y seguir por debajo de su propia historia.",
+            f, ancho='medio', ratio=1.05))
+
+    f = fig_asesor_mes_vs_previo(d_linea, mes, mes_previo, para_pdf=True)
+    if f is not None:
+        items.append(_item(
+            f"Cada asesor, {mes} contra {mes_previo}",
+            "Conversaciones por asesor en los dos meses, con la variación de cada uno a la "
+            "derecha. Incluye a quien trabajó en cualquiera de los dos: si alguien desaparece "
+            "de un mes al otro, ese cero es el dato.", f, ratio=0.40, solo=True))
+
+    tm = tabla_metricas_meses(matriz, mes, parciales)
+    if not tm.empty:
+        items.append({'tipo': 'tabla', 'titulo': "Todos los indicadores, mes por mes",
+                      'solo': True,
+                      'desc': f"El histórico completo en una sola vista. La columna marcada con ▸ "
+                              f"es {mes}; la última es el promedio de todos los meses. "
+                              "Permite ver si un valor del mes es excepcional o es el ritmo normal.",
+                      'obj': tm})
+
+    # El resto del bloque, ya calculado solo sobre el mes.
+    items += figuras_asesores(d_mes, linea, [mes], mensual=True)
+    return items
+
+def figuras_asesores(d, linea, periodos_orden, mensual=False):
     """Todo el bloque de asesores, calculado sobre `d` (ya filtrado a esa línea)."""
     items = []
     if d.empty:
@@ -1922,28 +2526,31 @@ def figuras_asesores(d, linea, periodos_orden):
     conv = d[COL_ID].nunique()
     cont = d['contactNumber'].nunique()
     dias = dias_habiles_efectivos(d['createdAt_dt'])
-    items.append({'tipo': 'kpis', 'titulo': f"Capacidad instalada · {linea}",
-                  'desc': f"Medido sobre {dias} días hábiles reales del período, con jornada de "
-                          f"{HORARIO_TXT} hs. Todos los tiempos descuentan noches, fines de semana y feriados.",
-                  'obj': [("Conversaciones", f"{conv:,}"), ("Clientes atendidos", f"{cont:,}"),
-                          ("Chats por cliente", f"{conv/cont:.2f}" if cont else "s/d"),
-                          ("Chats por día hábil", f"{conv/dias:.1f}" if dias else "s/d"),
-                          ("Chats por hora", f"{conv/dias/HORAS_JORNADA:.1f}" if dias else "s/d"),
-                          ("FRT mediano", f"{d['FRT_min'].median():.0f} min" if d['FRT_min'].notna().any() else "s/d"),
-                          ("FRT p90", f"{d['FRT_min'].quantile(0.9):.0f} min" if d['FRT_min'].notna().any() else "s/d"),
-                          ("Resolución mediana", f"{d['res_time_wh_min'].median():.0f} min" if d['res_time_wh_min'].notna().any() else "s/d")]})
+    # En modo mensual estos dos bloques los pone figuras_asesores_mensual con sus
+    # comparaciones, y el volumen mes a mes sería una única barra sin contexto.
+    if not mensual:
+        items.append({'tipo': 'kpis', 'titulo': f"Capacidad instalada · {linea}",
+                      'desc': f"Medido sobre {dias} días hábiles reales del período, con jornada de "
+                              f"{HORARIO_TXT} hs. Todos los tiempos descuentan noches, fines de semana y feriados.",
+                      'obj': [("Conversaciones", f"{conv:,}"), ("Clientes atendidos", f"{cont:,}"),
+                              ("Chats por cliente", f"{conv/cont:.2f}" if cont else "s/d"),
+                              ("Chats por día hábil", f"{conv/dias:.1f}" if dias else "s/d"),
+                              ("Chats por hora", f"{conv/dias/HORAS_JORNADA:.1f}" if dias else "s/d"),
+                              ("FRT mediano", f"{d['FRT_min'].median():.0f} min" if d['FRT_min'].notna().any() else "s/d"),
+                              ("FRT p90", f"{d['FRT_min'].quantile(0.9):.0f} min" if d['FRT_min'].notna().any() else "s/d"),
+                              ("Resolución mediana", f"{d['res_time_wh_min'].median():.0f} min" if d['res_time_wh_min'].notna().any() else "s/d")]})
 
-    # 1 · Volumen mes a mes
-    dm = d.groupby('periodo')[COL_ID].nunique().reset_index(name='Chats').sort_values('periodo')
-    f = px.bar(dm, x='periodo', y='Chats', text='Chats', color_discrete_sequence=['#157347'],
-               category_orders={'periodo': periodos_orden}, title="Volumen Mensual de Conversaciones")
-    f.update_traces(textposition='outside', cliponaxis=False, textfont=dict(size=14))
-    _tema_pdf(f, 400, inf=90)
-    f.update_layout(xaxis_title="", yaxis_title="Conversaciones", xaxis=dict(tickangle=-25))
-    items.append(_item("Volumen de trabajo mes a mes",
-                       "Conversaciones únicas iniciadas en cada mes. Es la medida de carga: cuánto "
-                       "volumen tuvo que absorber el equipo. Compararlo contra la dotación del mes "
-                       "muestra si el crecimiento se está acompañando con gente.", f, ratio=0.235))
+        # 1 · Volumen mes a mes
+        dm = d.groupby('periodo')[COL_ID].nunique().reset_index(name='Chats').sort_values('periodo')
+        f = px.bar(dm, x='periodo', y='Chats', text='Chats', color_discrete_sequence=['#157347'],
+                   category_orders={'periodo': periodos_orden}, title="Volumen Mensual de Conversaciones")
+        f.update_traces(textposition='outside', cliponaxis=False, textfont=dict(size=14))
+        _tema_pdf(f, 400, inf=90)
+        f.update_layout(xaxis_title="", yaxis_title="Conversaciones", xaxis=dict(tickangle=-25))
+        items.append(_item("Volumen de trabajo mes a mes",
+                           "Conversaciones únicas iniciadas en cada mes. Es la medida de carga: cuánto "
+                           "volumen tuvo que absorber el equipo. Compararlo contra la dotación del mes "
+                           "muestra si el crecimiento se está acompañando con gente.", f, ratio=0.235))
 
     # 2 · Carga horaria
     dh = d[(d['hora'] >= HORA_GRAF_INI) & (d['hora'] <= HORA_GRAF_FIN)]
@@ -2515,10 +3122,17 @@ def construir_pdf(bloques, titulo, subtitulo, meta):
         # lugar para que el primer gráfico comparta la página.
         cols = cols or (6 if len(pares) > 8 else 4)
         datos, fila = [], []
-        for et, val in pares:
-            fila.append(Paragraph(
-                f"<font size=6.2 color='#5B6E67'>{et.upper()}</font><br/>"
-                f"<font size=13 color='#0F5132'><b>{val}</b></font>", DESC))
+        for par in pares:
+            # Dos formas: (etiqueta, valor) o (etiqueta, valor, (variación, color)).
+            # La tercera se usa en el reporte mensual, donde cada número lleva
+            # debajo cuánto cambió respecto del mes anterior.
+            et, val = par[0], par[1]
+            var = par[2] if len(par) > 2 else None
+            txt = (f"<font size=6.2 color='#5B6E67'>{et.upper()}</font><br/>"
+                   f"<font size=13 color='#0F5132'><b>{val}</b></font>")
+            if var:
+                txt += f"<br/><font size=6.8 color='{var[1]}'>{var[0]}</font>"
+            fila.append(Paragraph(txt, DESC))
             if len(fila) == cols:
                 datos.append(fila); fila = []
         if fila:
@@ -2565,7 +3179,10 @@ def construir_pdf(bloques, titulo, subtitulo, meta):
     def alto_de(item, ancho_pt):
         if item['tipo'] == 'kpis':
             cols_kpi = 6 if len(item['obj']) > 8 else 4
-            return ALTO_TITULO + ALTO_DESC + int(np.ceil(len(item['obj']) / cols_kpi)) * 35 + 12
+            # Con variación cada celda lleva un renglón más.
+            alto_celda = 46 if any(len(p) > 2 for p in item['obj']) else 35
+            return (ALTO_TITULO + ALTO_DESC
+                    + int(np.ceil(len(item['obj']) / cols_kpi)) * alto_celda + 12)
         if item['tipo'] == 'tabla':
             return ALTO_TITULO + ALTO_DESC + (len(item['obj']) + 1) * 23 + 14
         # Usa la medida final (ya recortada si hacía falta): si estimara el alto sin
@@ -2829,12 +3446,13 @@ kpi10.metric("Conexiones Activas", f"{df['conexion'].nunique()}",
 
 st.write("")
 
-tab_pan, tab_ase, tab_car, tab_com, tab_pdf = st.tabs([
+tab_pan, tab_ase, tab_car, tab_com, tab_pdf, tab_api = st.tabs([
     "📊  Panorama",
     "🧑‍💼  Asesores · Capacidad y Eficiencia",
     "💼  Cartera y Clientes",
     "🎯  Comercial · Embudo de Ventas",
-    "📄  Reporte PDF"
+    "📄  Reporte PDF",
+    "🔌  API en vivo"
 ])
 
 # ---------------------------------------------------------
@@ -4166,31 +4784,132 @@ with tab_pdf:
     base_ase = df_pdf[df_pdf['conexion'] == linea_ase]
     base_com = df_pdf[df_pdf['conexion'] == linea_com]
 
+    # ---- Modo mensual, solo para el bloque de asesores.
+    # El comercial se mide por campaña y por publicación, no por mes calendario,
+    # así que esta opción no lo toca.
+    mes_elegido = None
+    if 'asesores' in claves:
+        hist_ase = df_raw[df_raw['conexion'] == linea_ase]
+        meses_ase = [p for p in periodos_disponibles if p in set(hist_ase['periodo'])]
+        modo = st.radio(
+            "¿Cómo querés ver el bloque de asesores?",
+            ["Período completo, de punta a punta",
+             "Un mes puntual, comparado contra su historia"],
+            key="modo_ase",
+            help="El modo mensual calcula todo sobre el mes elegido y le agrega adelante la "
+                 "comparación contra el mes anterior, contra el promedio del resto y contra "
+                 "cada uno de los demás meses.")
+        if modo.startswith("Un mes"):
+            if len(meses_ase) < 2:
+                st.warning("Hace falta al menos dos meses cargados para poder comparar. "
+                           f"Hoy hay {len(meses_ase)}.", icon="📅")
+            else:
+                mes_elegido = st.selectbox("Mes a analizar:", meses_ase,
+                                           index=len(meses_ase) - 1, key="mes_ase")
+                i_m = meses_ase.index(mes_elegido)
+                prev_txt = f"contra **{meses_ase[i_m-1]}**" if i_m > 0 else \
+                    "sin mes anterior con qué comparar (es el primero del histórico)"
+                st.caption(f"Se compara {prev_txt}, contra el promedio de los otros "
+                           f"{len(meses_ase)-1} meses, y contra cada mes en una tabla. "
+                           "El filtro de período del panel lateral no afecta a este modo: "
+                           "la comparación necesita todo el histórico.")
+
     resumen = []
     if 'asesores' in claves:
-        resumen.append(f"**{linea_ase}**: {base_ase[COL_ID].nunique():,} conversaciones")
+        if mes_elegido:
+            n = df_raw[(df_raw['conexion'] == linea_ase) &
+                       (df_raw['periodo'] == mes_elegido)][COL_ID].nunique()
+            resumen.append(f"**{linea_ase}**: {n:,} conversaciones de {mes_elegido}")
+        else:
+            resumen.append(f"**{linea_ase}**: {base_ase[COL_ID].nunique():,} conversaciones")
     if 'comercial' in claves:
         resumen.append(f"**{linea_com}**: {base_com['contactNumber'].nunique():,} contactos")
     st.caption("Va a incluir " + " y ".join(resumen) +
-               f", del período {', '.join(periodos_sel) if periodos_sel else 'completo'}.")
+               (f", del período {', '.join(periodos_sel) if periodos_sel else 'completo'}."
+                if not mes_elegido else "."))
+
+    # ---- Vista previa: ver la comparación antes de renderizar el PDF entero.
+    if mes_elegido:
+        with st.expander(f"Ver la comparación de {mes_elegido} antes de exportar",
+                         expanded=True):
+            hist_ase = df_raw[df_raw['conexion'] == linea_ase]
+            matriz_prev = metricas_por_mes(hist_ase, periodos_disponibles)
+            i_m = matriz_prev.index[matriz_prev['periodo'] == mes_elegido][0]
+            prev_mes = matriz_prev.loc[i_m - 1, 'periodo'] if i_m > 0 else None
+
+            d_mes_prev = hist_ase[hist_ase['periodo'] == mes_elegido]
+            parcial_prev, hc, hm = cobertura_del_mes(d_mes_prev, mes_elegido)
+            if parcial_prev:
+                st.warning(
+                    f"**{mes_elegido} está incompleto**: hay datos de {hc} de los {hm} días "
+                    "hábiles del mes. Los totales no se comparan contra un mes entero "
+                    "—una caída del 80% sería solo el calendario— así que quedan marcados "
+                    "como no comparables y fuera del gráfico de variación. Los indicadores "
+                    "por día y los tiempos de respuesta sí son válidos.", icon="📅")
+            kpis = kpis_mes_comparado(matriz_prev, mes_elegido, parcial_prev)
+            for fila_i in range(0, len(kpis), 5):
+                cols = st.columns(5)
+                for c, (et, val, var) in zip(cols, kpis[fila_i:fila_i + 5]):
+                    c.metric(et, val)
+                    c.markdown(f"<span style='color:{var[1]};font-size:.78rem'>{var[0]}</span>",
+                               unsafe_allow_html=True)
+
+            parciales_prev = meses_parciales(hist_ase, matriz_prev)
+            g1 = fig_evolucion_destacada(matriz_prev, mes_elegido, parciales=parciales_prev)
+            if g1 is not None:
+                grafico(g1, "Evolución con el mes destacado", "reporte_mes")
+            c1, c2 = st.columns(2)
+            with c1:
+                g2 = fig_variacion_metricas(matriz_prev, mes_elegido, 'anterior',
+                                            parcial=parcial_prev)
+                if g2 is not None:
+                    grafico(g2, "Variación contra el mes anterior", "reporte_mes")
+            with c2:
+                g3 = fig_variacion_metricas(matriz_prev, mes_elegido, 'promedio',
+                                            parcial=parcial_prev)
+                if g3 is not None:
+                    grafico(g3, "Variación contra el promedio", "reporte_mes")
+            g4 = fig_asesor_mes_vs_previo(hist_ase, mes_elegido, prev_mes)
+            if g4 is not None:
+                grafico(g4, "Cada asesor mes contra mes", "reporte_mes")
+            tm = tabla_metricas_meses(matriz_prev, mes_elegido, parciales_prev)
+            if not tm.empty:
+                st.markdown("###### Todos los indicadores, mes por mes")
+                st.caption(f"La columna marcada con ▸ es {mes_elegido}.")
+                st.dataframe(tm, hide_index=True, **ANCHO)
 
     if st.button("🖨️  Generar PDF", type="primary", key="btn_pdf"):
         with st.spinner("Renderizando los gráficos y armando el documento…"):
             try:
                 bloques = []
                 if 'asesores' in claves:
-                    bloques.append((f"Asesores · Capacidad y Eficiencia · {linea_ase}",
-                                    figuras_asesores(base_ase, linea_ase, periodos_disponibles)))
+                    if mes_elegido:
+                        # El histórico completo, no el filtrado: la comparación lo necesita.
+                        bloques.append((f"Asesores · {mes_elegido} · {linea_ase}",
+                                        figuras_asesores_mensual(
+                                            df_raw[df_raw['conexion'] == linea_ase],
+                                            linea_ase, mes_elegido, periodos_disponibles)))
+                    else:
+                        bloques.append((f"Asesores · Capacidad y Eficiencia · {linea_ase}",
+                                        figuras_asesores(base_ase, linea_ase, periodos_disponibles)))
                 if 'comercial' in claves:
                     bloques.append((f"Comercial · Embudo de Ventas · {linea_com}",
                                     figuras_comercial(base_com, linea_com, df_raw)))
 
                 etiqueta_corta = ("asesores" if claves == ['asesores']
                                   else "comercial" if claves == ['comercial'] else "completo")
+                if mes_elegido:
+                    etiqueta_corta += "_" + mes_elegido.split(' ')[0].replace('-', '')
+                periodo_txt = (f"Mes analizado: {mes_elegido}, comparado contra el mes anterior, "
+                               "contra el promedio del resto y contra cada mes del histórico"
+                               if mes_elegido else
+                               f"Período analizado: {', '.join(periodos_sel) if periodos_sel else 'todo el histórico'}")
                 pdf = construir_pdf(
                     bloques,
-                    titulo=f"Reporte de Mensajería · {eleccion.split(' (')[0]}",
-                    subtitulo=f"Período analizado: {', '.join(periodos_sel) if periodos_sel else 'todo el histórico'}. "
+                    titulo=(f"Reporte de Mensajería · {mes_elegido}" if mes_elegido and
+                            claves == ['asesores'] else
+                            f"Reporte de Mensajería · {eleccion.split(' (')[0]}"),
+                    subtitulo=f"{periodo_txt}. "
                               f"Jornada laboral de {HORARIO_TXT} hs: todos los tiempos de respuesta y "
                               "resolución están medidos en minutos de jornada, descontando noches, fines "
                               "de semana y feriados de Argentina. La unidad de conteo es la conversación "
@@ -4226,3 +4945,163 @@ y cómo leerlo, para que el reporte se entienda sin tener a alguien al lado expl
   prospectos, ritmo diario de entrada, ventanas horarias sin cobertura y rendimiento por asesor.
 - **Completo** — las dos, cada una arrancando en página nueva con su banda de título.
 """)
+
+
+# ---------------------------------------------------------
+# API EN VIVO · prueba de conexión y verificación contra el Excel
+# ---------------------------------------------------------
+with tab_api:
+    section_header(
+        "API", "Lectura en Vivo desde Whaticket",
+        subtitle="Esta solapa es independiente del resto: trae los datos por la API y los "
+                 "compara contra las planillas. Nada de lo que pase acá afecta a las otras "
+                 "solapas, que siguen leyendo Drive.")
+
+    if not wk_token():
+        st.warning(
+            "**Falta el token.** Agregalo en Streamlit Cloud → Manage app → Settings → "
+            "Secrets, en una línea aparte:\n\n```\nWHATICKET_TOKEN = \"tu-token-acá\"\n```\n\n"
+            "El token se crea en Whaticket → Integraciones → Tokens. Nunca va al repo "
+            "de GitHub.", icon="🔑")
+    else:
+        me, err_me = wk_me()
+        if err_me:
+            st.error(f"No se pudo validar el token → {err_me}")
+        else:
+            c1, c2 = st.columns([2, 3])
+            with c1:
+                st.success(f"Conectado como **{me.get('name', '—')}**"
+                           + (f" · {me.get('company', {}).get('name')}"
+                              if isinstance(me.get('company'), dict) else ""), icon="✅")
+            permisos = me.get('permissions') or []
+            with c2:
+                falta = [p for p in ('tickets:viewAll', 'contacts:view', 'reports:view')
+                         if permisos and p not in permisos]
+                if falta:
+                    st.error("Al token le faltan permisos: **" + "**, **".join(falta) +
+                             "**. Sin `tickets:viewAll` la lista de chats vuelve siempre "
+                             "vacía. Se ajustan en el perfil asociado al token, sin "
+                             "necesidad de emitir otro.")
+                elif permisos:
+                    st.caption(f"Permisos del token: {len(permisos)} · los tres necesarios están.")
+
+            with st.expander("Qué trae la API y qué no (leído de la especificación)"):
+                st.markdown("""
+| Dato | ¿Está en la API? | De dónde sale |
+|---|---|---|
+| Etiquetas por contacto (monto, broker, desenlace) | **Sí** | `GET /contacts` |
+| Línea de WhatsApp y asesor de cada chat | **Sí** | `GET /tickets` |
+| Cuándo escribió cada contacto | **Sí** | `GET /tickets` |
+| Ausencias del equipo | **Sí** | `GET /reports/away-periods` |
+| Totales oficiales del período | **Sí** | `GET /reports/conversations` |
+| Tiempo de primera respuesta y de resolución | **No** | — |
+| `conversationId` real | **No** | — |
+
+Por eso esto alimenta el **análisis comercial**, que se calcula por contacto, etiqueta,
+línea y fecha. La velocidad de respuesta y todo el bloque de asesores siguen saliendo
+de las planillas de Drive.
+""")
+
+            st.markdown("###### Período a traer")
+            hoy = datetime.now().date()
+            cc1, cc2, cc3 = st.columns([1, 1, 1])
+            with cc1:
+                api_desde = st.date_input("Desde:", hoy - timedelta(days=30),
+                                          key="api_desde", max_value=hoy)
+            with cc2:
+                api_hasta = st.date_input("Hasta:", hoy, key="api_hasta", max_value=hoy)
+            with cc3:
+                st.caption("")
+                traer = st.button("🔌  Traer datos de la API", type="primary", **ANCHO)
+
+            if api_desde > api_hasta:
+                st.error("La fecha de inicio es posterior a la de fin.")
+            elif (api_hasta - api_desde).days > 90:
+                st.error("La API limita los reportes a 90 días. Acortá el período.")
+            elif traer or st.session_state.get("api_ok"):
+                st.session_state["api_ok"] = True
+                conex, usrs, errs_cat = wk_catalogos()
+                cont_df, errs_c = wk_contactos()
+                tick_df, errs_t = wk_tickets(f"{api_desde}T00:00:00Z")
+                for e in errs_cat + errs_c + errs_t:
+                    st.error(e)
+
+                if tick_df.empty:
+                    st.warning("La API no devolvió ningún chat. La causa más común es que "
+                               "al token le falte el permiso `tickets:viewAll`: sin él la "
+                               "respuesta viene vacía siempre, sin dar error.")
+                else:
+                    api_df = wk_armar_df(tick_df, cont_df, conex, usrs)
+                    api_df['createdAt_tmp'] = pd.to_datetime(api_df['createdAt'],
+                                                             errors='coerce', utc=True)
+                    en_rango = api_df[api_df['createdAt_tmp'].dt.date.between(
+                        api_desde, api_hasta)]
+
+                    m1, m2, m3, m4 = st.columns(4)
+                    m1.metric("Chats traídos", f"{len(tick_df):,}",
+                              help="Todo lo que bajó la paginación, antes de recortar al período.")
+                    m2.metric("Dentro del período", f"{len(en_rango):,}")
+                    m3.metric("Contactos con etiquetas", f"{int((cont_df['tags'].fillna('') != '').sum()):,}"
+                              if not cont_df.empty else "0")
+                    m4.metric("Líneas detectadas", f"{en_rango['connection'].nunique()}")
+
+                    st.markdown("###### Comparación contra las planillas de Drive")
+                    st.caption("El mismo período, calculado por los dos caminos. Si los "
+                               "números coinciden, la lectura por API es confiable.")
+                    base_x = df_raw[pd.to_datetime(df_raw['createdAt_dt'], errors='coerce')
+                                    .dt.date.between(api_desde, api_hasta)]
+                    comp = pd.DataFrame([
+                        {"Métrica": "Contactos únicos",
+                         "Excel (Drive)": base_x['contactNumber'].nunique(),
+                         "API (en vivo)": en_rango['contactNumber'].nunique()},
+                        {"Métrica": "Conversaciones",
+                         "Excel (Drive)": base_x[COL_ID].nunique(),
+                         "API (en vivo)": en_rango['conversationId'].nunique()},
+                        {"Métrica": "Líneas con actividad",
+                         "Excel (Drive)": base_x['conexion'].nunique(),
+                         "API (en vivo)": en_rango['connection'].nunique()},
+                        {"Métrica": "Contactos con alguna etiqueta",
+                         "Excel (Drive)": base_x[base_x['tags'].fillna('') != '']['contactNumber'].nunique(),
+                         "API (en vivo)": en_rango[en_rango['tags'].fillna('') != '']['contactNumber'].nunique()},
+                    ])
+                    comp["Diferencia"] = comp["API (en vivo)"] - comp["Excel (Drive)"]
+                    st.dataframe(comp, hide_index=True, **ANCHO)
+                    st.caption(
+                        "Las conversaciones **no tienen por qué coincidir**: el Excel cuenta "
+                        "episodios de atención y la API cuenta chats, y un chat que se reabre "
+                        "son varios episodios. Los contactos únicos sí deberían dar parecido, "
+                        "y es el número que conviene mirar.")
+
+                    st.markdown("###### Lo que llegó, tal cual")
+                    vista = en_rango[['contactName', 'contactNumber', 'connection', 'user',
+                                      'createdAt', 'status', 'tags']].copy()
+                    vista['createdAt'] = pd.to_datetime(
+                        vista['createdAt'], errors='coerce', utc=True).dt.strftime('%d/%m %H:%M')
+                    st.dataframe(vista.rename(columns={
+                        'contactName': 'Contacto', 'contactNumber': 'Número',
+                        'connection': 'Línea', 'user': 'Asesor', 'createdAt': 'Abierto',
+                        'status': 'Estado', 'tags': 'Etiquetas'}),
+                        hide_index=True, **ANCHO)
+
+                    st.markdown("###### Reporte oficial de Whaticket, para contrastar")
+                    hrs = st.checkbox("Medir las duraciones solo en horario laboral",
+                                      value=True, key="api_wh",
+                                      help="Whaticket calcula sus propias duraciones en "
+                                           "horario comercial. Sirve de control independiente "
+                                           f"del motor de {HORARIO_TXT} del tablero.")
+                    rep, err_r = wk_get("/reports/conversations", {
+                        "dateFrom": str(api_desde), "dateTo": str(api_hasta),
+                        "workingHours": "true" if hrs else "false"})
+                    if err_r:
+                        st.error(err_r)
+                    elif rep:
+                        r1, r2, r3 = st.columns(3)
+                        cre = rep.get('created') or {}
+                        res = rep.get('resolved') or {}
+                        r1.metric("Conversaciones creadas", f"{cre.get('count', '—'):,}"
+                                  if isinstance(cre.get('count'), int) else "—")
+                        r2.metric("Resueltas en el período", f"{res.get('count', '—'):,}"
+                                  if isinstance(res.get('count'), int) else "—")
+                        r3.metric("Zona horaria", rep.get('timezone', '—'))
+                        with st.expander("Respuesta completa del reporte"):
+                            st.json(rep, expanded=False)
