@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import os
 import glob
 import shutil
@@ -2415,6 +2416,230 @@ def fig_asesor_mes_vs_previo(d, mes, mes_previo, para_pdf=False):
         uniformtext=dict(minsize=9, mode='show'))
     return fig
 
+# -----------------------------------------------------------
+# EVOLUCIÓN POR ASESOR
+# -----------------------------------------------------------
+# El bloque global dice si el equipo mejoró; estos dos dicen quién. Sin esto,
+# un mes "igual que el anterior" puede esconder que uno se llevó el doble de
+# carga y otro desapareció.
+AZUL_MENOS = '#3AAFB9'     # métricas donde menos es mejor: color propio para que
+                           # una barra larga no se lea como un logro
+METRICAS_ASESOR = [
+    ('Conversaciones',      'conv',  MAS_ES_MEJOR,   '{:,.0f}'),
+    ('% del total del mes', 'share', MAS_ES_MEJOR,   '{:,.1f}%'),
+    ('FRT mediano',         'frt',   MENOS_ES_MEJOR, '{:,.0f} min'),
+    ('Resolución mediana',  'res',   MENOS_ES_MEJOR, '{:,.0f} min'),
+]
+
+def metricas_por_asesor(d, mes):
+    """Indicadores de cada asesor en un mes. La participación se calcula sobre
+    el total de ESE mes, no sobre el total del período."""
+    g = d[d['periodo'] == mes]
+    if g.empty:
+        return pd.DataFrame(columns=['Asesor', 'conv', 'share', 'frt', 'res'])
+    total = g[COL_ID].nunique()
+    out = g.groupby('user').agg(conv=(COL_ID, 'nunique'),
+                                frt=('FRT_min', 'median'),
+                                res=('res_time_wh_min', 'median')).reset_index()
+    out['share'] = out['conv'] / total * 100 if total else np.nan
+    return out.rename(columns={'user': 'Asesor'})
+
+def _var_asesor(actual, previo, direccion):
+    """Texto y color de la variación de un asesor, con los casos de borde que
+    importan: el que recién entra y el que dejó de aparecer."""
+    if pd.isna(previo) or previo == 0:
+        return (COLOR_MEJORA, "nuevo") if pd.notna(actual) and actual > 0 else (COLOR_IGUAL, "")
+    if pd.isna(actual) or actual == 0:
+        return COLOR_EMPEORA, "sin actividad"
+    pct = (actual - previo) / abs(previo) * 100
+    if abs(pct) < 0.5:
+        return COLOR_IGUAL, "="
+    mejor = (actual > previo) if direccion == MAS_ES_MEJOR else (actual < previo)
+    return (COLOR_MEJORA if mejor else COLOR_EMPEORA), f"{pct:+.0f}%"
+
+def fig_tablero_asesores(d_linea, mes, mes_previo, para_pdf=False):
+    """Una fila por asesor con cuatro indicadores, su posición dentro del equipo
+    y su variación contra el mes anterior.
+
+    La marca dorada sobre cada barra es el promedio del equipo: con esa
+    referencia, cada barra se interpreta sola sin tener que buscar la fila del
+    promedio abajo.
+    """
+    A = metricas_por_asesor(d_linea, mes)
+    B = (metricas_por_asesor(d_linea, mes_previo) if mes_previo
+         else pd.DataFrame(columns=A.columns))
+    if A.empty and B.empty:
+        return None
+    nombres = sorted(set(A['Asesor']) | set(B['Asesor']),
+                     key=lambda x: -float(A.set_index('Asesor')['conv'].get(x, 0) or 0))
+    D = pd.DataFrame({'Asesor': nombres})
+    for c in ('conv', 'share', 'frt', 'res'):
+        D[c] = D['Asesor'].map(A.set_index('Asesor')[c]) if not A.empty else np.nan
+        D[c + '_p'] = D['Asesor'].map(B.set_index('Asesor')[c]) if not B.empty else np.nan
+    for c in ('conv', 'share'):
+        D[c] = D[c].fillna(0)
+        D[c + '_p'] = D[c + '_p'].fillna(0)
+    # El promedio del equipo ignora a los que no trabajaron ese mes: incluir
+    # ceros de gente ausente bajaría la referencia y haría ver bien a todos.
+    prom = {c: D[c].replace(0, np.nan).mean() for c in ('conv', 'share', 'frt', 'res')}
+    prom_p = {c: D[c + '_p'].replace(0, np.nan).mean() for c in ('conv', 'share', 'frt', 'res')}
+
+    filas = nombres + ['__EQUIPO__']
+    n = len(filas)
+    fig = go.Figure()
+    ANCHO_COL, X0 = 0.225, 0.155
+    pista = ANCHO_COL - 0.045
+
+    for ci, (titulo, clave, direccion, fmt) in enumerate(METRICAS_ASESOR):
+        x0 = X0 + ci * ANCHO_COL
+        serie = list(D[clave]) + [prom[clave]]
+        serie_p = list(D[clave + '_p']) + [prom_p[clave]]
+        tope = np.nanmax([v for v in serie if pd.notna(v)] + [1])
+        fig.add_annotation(x=x0, y=1.055, xref='paper', yref='paper',
+                           text=f"<b>{titulo.upper()}</b>", showarrow=False,
+                           xanchor='left', font=dict(size=11.5, color='#0F5132'))
+        for ri, (nombre, v, vp) in enumerate(zip(filas, serie, serie_p)):
+            y = 1 - (ri + 0.5) / n
+            equipo = nombre == '__EQUIPO__'
+            fig.add_shape(type='rect', xref='paper', yref='paper', x0=x0, x1=x0 + pista,
+                          y0=y - 0.036, y1=y - 0.022, fillcolor='#F0F5F2',
+                          line=dict(width=0), layer='below')
+            largo = 0 if (pd.isna(v) or not tope) else (v / tope) * pista
+            if largo > 0:
+                fig.add_shape(type='rect', xref='paper', yref='paper', x0=x0, x1=x0 + largo,
+                              y0=y - 0.036, y1=y - 0.022, line=dict(width=0), layer='below',
+                              fillcolor=('#C9A227' if equipo else
+                                         '#157347' if direccion == MAS_ES_MEJOR else AZUL_MENOS))
+            if not equipo and pd.notna(prom[clave]) and tope:
+                xm = x0 + (prom[clave] / tope) * pista
+                fig.add_shape(type='line', xref='paper', yref='paper', x0=xm, x1=xm,
+                              y0=y - 0.040, y1=y - 0.018, line=dict(color='#C9A227', width=1.6))
+            fig.add_annotation(x=x0, y=y + 0.030, xref='paper', yref='paper',
+                               text=f"<b>{'—' if pd.isna(v) else fmt.format(v)}</b>",
+                               showarrow=False, xanchor='left',
+                               font=dict(size=15 if equipo else 14.5,
+                                         color='#C9A227' if equipo else '#1A252C'))
+            col, var = _var_asesor(v, vp, direccion)
+            if var:
+                fig.add_annotation(x=x0 + pista, y=y + 0.032, xref='paper', yref='paper',
+                                   text=f"<b>{var}</b>", showarrow=False, xanchor='right',
+                                   font=dict(size=12, color=col))
+                if pd.notna(vp) and var != 'nuevo':
+                    fig.add_annotation(x=x0 + pista, y=y + 0.008, xref='paper', yref='paper',
+                                       text=f"desde {fmt.format(vp)}", showarrow=False,
+                                       xanchor='right', font=dict(size=9, color='#8A9A93'))
+
+    for ri, nombre in enumerate(filas):
+        y = 1 - (ri + 0.5) / n
+        equipo = nombre == '__EQUIPO__'
+        fig.add_annotation(x=0.0, y=y + 0.012, xref='paper', yref='paper',
+                           text=f"<b>{'PROMEDIO DEL EQUIPO' if equipo else nombre}</b>",
+                           showarrow=False, xanchor='left',
+                           font=dict(size=11 if equipo else 14,
+                                     color='#C9A227' if equipo else '#0F5132'))
+        if ri < n - 1:
+            fig.add_shape(type='line', xref='paper', yref='paper', x0=0, x1=1,
+                          y0=y - 0.058, y1=y - 0.058,
+                          line=dict(color='#E5EBE8', width=1), layer='below')
+    fig.add_shape(type='rect', xref='paper', yref='paper', x0=-0.012, x1=1.012,
+                  y0=0.004, y1=1 - (n - 1) / n - 0.012, fillcolor='#FDF9EC',
+                  line=dict(width=0), layer='below')
+
+    base = f"contra {mes_previo}" if mes_previo else "sin mes anterior con qué comparar"
+    fig.update_layout(
+        height=150 + 90 * n, width=1500,
+        title=dict(text=f"<b>Cada asesor en {mes}</b>"
+                        f"<br><span style='font-size:12.5px;color:#8A9A93'>Valor del mes, "
+                        f"barra de posición dentro del equipo y variación {base}. El verde es "
+                        f"mejora y el rojo retroceso según la dirección de cada indicador.<br>"
+                        f"La marca dorada sobre cada barra es el promedio del equipo, y las "
+                        f"barras celestes son los indicadores donde menos es mejor.</span>",
+                   font=dict(color='#0F5132', size=22), x=0.005, xanchor='left', y=0.975),
+        xaxis=dict(visible=False, range=[0, 1]), yaxis=dict(visible=False, range=[0, 1]),
+        margin=dict(t=158, b=20, l=25, r=55), showlegend=False,
+        paper_bgcolor='#FFFFFF', plot_bgcolor='#FFFFFF',
+        font=dict(family='Inter, Segoe UI, sans-serif', color='#1A252C'))
+    return fig
+
+def fig_evolucion_por_asesor(d_linea, mes, periodos_orden, para_pdf=False):
+    """Un panel por asesor con su participación en cada mes del histórico.
+
+    Va en PARTICIPACIÓN y no en conversaciones a propósito: en valores absolutos,
+    con alguien en 643 y otro en 2, los asesores chicos quedan planos e ilegibles
+    bajo una escala compartida, y con escala libre dejan de ser comparables.
+
+    La línea punteada de cada panel es el PROMEDIO DE ESE ASESOR en los meses en
+    que trabajó, no una meta de reparto parejo: comparar a cada uno contra sí
+    mismo responde «¿está en su nivel?», que es la pregunta real. Los meses sin
+    actividad quedan fuera de ese promedio, porque si no alguien que entró en
+    octubre arrastraría ceros de meses en los que no existía.
+    """
+    meses = [m for m in periodos_orden if m in set(d_linea['periodo'])]
+    if not meses:
+        return None
+    por_mes = {m: metricas_por_asesor(d_linea, m).set_index('Asesor')['share']
+               for m in meses}
+    act = metricas_por_asesor(d_linea, mes)
+    nombres = sorted({a for s in por_mes.values() for a in s.index},
+                     key=lambda x: -float(act.set_index('Asesor')['share'].get(x, 0) or 0))
+    if not nombres:
+        return None
+
+    serie = {a: [float(por_mes[m].get(a, 0) or 0) for m in meses] for a in nombres}
+    tope = max([v for a in serie for v in serie[a]] + [1]) * 1.32
+    # El promedio propio va en el TÍTULO de cada panel y no como etiqueta sobre
+    # la línea: ahí se montaba encima del valor del último mes.
+    propios = {}
+    for a in nombres:
+        activos = [v for v in serie[a] if v > 0]
+        propios[a] = float(np.mean(activos)) if activos else np.nan
+    titulos = [(f"{a}<br><span style='font-size:10px;color:#A8861F'>su promedio "
+                f"{propios[a]:.1f}%</span>") if pd.notna(propios[a]) and
+               len([v for v in serie[a] if v > 0]) > 1 else a
+               for a in nombres]
+
+    ncols = 3 if len(nombres) <= 6 else 4
+    nfilas = int(np.ceil(len(nombres) / ncols))
+    fig = make_subplots(rows=nfilas, cols=ncols, subplot_titles=titulos,
+                        horizontal_spacing=0.055, vertical_spacing=0.21)
+    etiquetas = [m.split('·')[-1].strip()[:3] for m in meses]
+
+    for k, a in enumerate(nombres):
+        r, c = k // ncols + 1, k % ncols + 1
+        vals = serie[a]
+        activos = [v for v in vals if v > 0]
+        propio = propios[a]
+        fig.add_trace(go.Bar(
+            x=etiquetas, y=vals,
+            marker=dict(color=['#157347' if m == mes else '#C6DED1' for m in meses],
+                        line=dict(color='#FFFFFF', width=1)),
+            text=[f"{v:.1f}%" if v else "0" for v in vals],
+            textposition='outside', cliponaxis=False, textfont=dict(size=10),
+            showlegend=False, hovertemplate="%{x}<br>%{y:.1f}%<extra></extra>"), r, c)
+        if pd.notna(propio) and len(activos) > 1:
+            fig.add_hline(y=propio, line=dict(color='#C9A227', width=1.8, dash='dash'),
+                          row=r, col=c)
+        fig.update_yaxes(range=[0, tope], showgrid=True, gridcolor='#EEF3F0',
+                         zeroline=False, ticksuffix='%', tickfont=dict(size=9), row=r, col=c)
+        fig.update_xaxes(tickfont=dict(size=10.5), showgrid=False, row=r, col=c)
+    for ann in fig.layout.annotations[:len(nombres)]:
+        ann.font = dict(size=13.5, color='#0F5132', family='Inter, Segoe UI, sans-serif')
+
+    fig.update_layout(
+        height=175 + 350 * nfilas, width=1500, bargap=0.34,
+        title=dict(text="<b>Cómo evolucionó la participación de cada asesor</b>"
+                        f"<br><span style='font-size:12.5px;color:#8A9A93'>Porcentaje de las "
+                        f"conversaciones del mes que tomó cada uno, en todos los meses del "
+                        f"histórico, con {mes} resaltado.<br>La línea punteada es el promedio "
+                        f"de cada asesor en los meses que trabajó: por encima cargó más que su "
+                        f"propio nivel habitual, por debajo menos.</span>",
+                   font=dict(color='#0F5132', size=22), x=0.005, xanchor='left', y=0.975),
+        margin=dict(t=150, b=40, l=55, r=25),
+        paper_bgcolor='#FFFFFF', plot_bgcolor='#FFFFFF',
+        font=dict(family='Inter, Segoe UI, sans-serif', color='#1A252C'),
+        uniformtext=dict(minsize=8, mode='show'))
+    return fig
+
 def tabla_metricas_meses(matriz, mes, parciales=None):
     """Matriz indicador × mes, con el mes elegido marcado y el promedio al final.
 
@@ -2496,13 +2721,30 @@ def figuras_asesores_mensual(d_linea, linea, mes, periodos_orden):
             "puede mejorar contra el anterior y seguir por debajo de su propia historia.",
             f, ancho='medio', ratio=1.05))
 
-    f = fig_asesor_mes_vs_previo(d_linea, mes, mes_previo, para_pdf=True)
+    # Reemplaza al gráfico de barras enfrentadas: dice lo mismo sobre volumen y
+    # además agrega participación, FRT y resolución en el mismo espacio.
+    f = fig_tablero_asesores(d_linea, mes, mes_previo, para_pdf=True)
     if f is not None:
         items.append(_item(
-            f"Cada asesor, {mes} contra {mes_previo}",
-            "Conversaciones por asesor en los dos meses, con la variación de cada uno a la "
-            "derecha. Incluye a quien trabajó en cualquiera de los dos: si alguien desaparece "
-            "de un mes al otro, ese cero es el dato.", f, ratio=0.40, solo=True))
+            f"Cada asesor en {mes}, indicador por indicador",
+            "Cuatro indicadores por asesor con su valor del mes, su posición dentro del equipo "
+            "y la variación contra el mes anterior. La marca dorada sobre cada barra es el "
+            "promedio del equipo, así cada fila se interpreta sin buscar la referencia abajo. "
+            "Las barras celestes son los indicadores donde menos es mejor: una barra larga de "
+            "FRT no es un logro. Incluye a quien trabajó en cualquiera de los dos meses: si "
+            "alguien desaparece, ese cero es el dato.",
+            f, ratio=f.layout.height / f.layout.width, solo=True))
+
+    f = fig_evolucion_por_asesor(d_linea, mes, periodos_orden, para_pdf=True)
+    if f is not None:
+        items.append(_item(
+            "Cómo evolucionó la participación de cada asesor",
+            "Un panel por asesor con todos los meses del histórico. Va medido en participación "
+            "y no en conversaciones porque, con un asesor en 600 chats y otro en 2, los chicos "
+            "quedarían planos bajo una escala compartida. La línea punteada de cada panel es el "
+            "promedio de ese asesor en los meses que trabajó: compara a cada uno contra su "
+            "propio nivel, no contra una meta de reparto que nadie acordó.",
+            f, ratio=f.layout.height / f.layout.width, solo=True))
 
     tm = tabla_metricas_meses(matriz, mes, parciales)
     if not tm.empty:
@@ -4869,9 +5111,12 @@ with tab_pdf:
                                             parcial=parcial_prev)
                 if g3 is not None:
                     grafico(g3, "Variación contra el promedio", "reporte_mes")
-            g4 = fig_asesor_mes_vs_previo(hist_ase, mes_elegido, prev_mes)
+            g4 = fig_tablero_asesores(hist_ase, mes_elegido, prev_mes)
             if g4 is not None:
-                grafico(g4, "Cada asesor mes contra mes", "reporte_mes")
+                grafico(g4, "Cada asesor, indicador por indicador", "reporte_mes")
+            g5 = fig_evolucion_por_asesor(hist_ase, mes_elegido, periodos_disponibles)
+            if g5 is not None:
+                grafico(g5, "Evolución de la participación por asesor", "reporte_mes")
             tm = tabla_metricas_meses(matriz_prev, mes_elegido, parciales_prev)
             if not tm.empty:
                 st.markdown("###### Todos los indicadores, mes por mes")
