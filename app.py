@@ -2640,6 +2640,244 @@ def fig_evolucion_por_asesor(d_linea, mes, periodos_orden, para_pdf=False):
         uniformtext=dict(minsize=8, mode='show'))
     return fig
 
+# -----------------------------------------------------------
+# CURVA DE APRENDIZAJE DE LOS CLIENTES NUEVOS
+# -----------------------------------------------------------
+def tramos_continuos(d, corte_dias=4):
+    """Tramos de fechas con datos seguidos.
+
+    Los Excel mensuales pueden dejar huecos: si falta febrero, un cliente dado de
+    alta en enero mostraría cero consultas en su segunda semana y aplanaría la
+    curva. Un alta solo sirve si su ventana de seguimiento entera cae dentro de
+    UN tramo continuo.
+    """
+    if d.empty:
+        return []
+    dias = np.sort(pd.to_datetime(d['createdAt_dt']).dt.normalize().unique())
+    if len(dias) == 0:
+        return []
+    tramos, ini, prev = [], dias[0], dias[0]
+    for x in dias[1:]:
+        if (x - prev) / np.timedelta64(1, 'D') > corte_dias:
+            tramos.append((pd.Timestamp(ini), pd.Timestamp(prev)))
+            ini = x
+        prev = x
+    tramos.append((pd.Timestamp(ini), pd.Timestamp(prev)))
+    return tramos
+
+def cohorte_clientes_nuevos(d, ventana_dias):
+    """Altas utilizables: marcadas por el CRM como contacto nuevo y con la ventana
+    de seguimiento completa dentro de un tramo continuo de datos.
+
+    `isNewContact` resultó confiable sobre el export: una sola marca por contacto
+    y siempre sobre su primera conversación. Es el único campo que distingue un
+    alta real de un cliente viejo que reaparece.
+    """
+    if d.empty or 'isNewContact' not in d.columns:
+        return pd.Series(dtype='datetime64[ns]'), 0
+    marcados = d[d['isNewContact'] == True]
+    if marcados.empty:
+        return pd.Series(dtype='datetime64[ns]'), 0
+    alta = marcados.groupby('contactNumber')['createdAt_dt'].min()
+    alta = pd.to_datetime(alta)
+    tramos = tramos_continuos(d)
+    ok = [c for c, t in alta.items()
+          if any(a <= t and t + pd.Timedelta(days=ventana_dias) <= b for a, b in tramos)]
+    return alta[alta.index.isin(ok)], len(alta) - len(ok)
+
+def curva_relativa_semanal(d, base_madura, min_altas=10, semanas_max=16, seed=7):
+    """Ritmo semanal de los clientes nuevos, medido COMO MÚLTIPLO del ritmo de un
+    cliente maduro. 1,0 significa «ya consulta como cualquier otro».
+
+    Relativo y no absoluto a propósito: el número absoluto depende del tamaño de
+    la cartera y del mes, y no se puede comparar entre períodos. El múltiplo sí.
+
+    Tres decisiones que definen el resultado:
+
+    · La cohorte es VARIABLE: cada alta aporta a la semana `s` solo si esa semana
+      entera cae dentro de su tramo continuo de datos. Así se llega mucho más
+      lejos en el eje que con cohorte fija, al costo de que `n` baje. Por eso `n`
+      se informa semana por semana y la banda se ensancha sola cuando quedan pocos.
+
+    · La banda es un intervalo de confianza del PROMEDIO por bootstrap, no la
+      dispersión entre clientes. Con 0,3 consultas por cliente y semana, la
+      mayoría de los clientes tiene 0 esa semana: los percentiles darían 0 en
+      casi todas y la banda no diría nada. Lo que sí importa acá es cuánta
+      confianza merece el promedio, y eso es lo que muestra.
+
+    · La conversación del alta no cuenta: existe por definición.
+    """
+    if d.empty or not base_madura:
+        return pd.DataFrame()
+    alta, _ = cohorte_clientes_nuevos(d, 0)
+    if len(alta) < min_altas:
+        return pd.DataFrame()
+    tramos = tramos_continuos(d)
+    fin_de = {}
+    for c, t in alta.items():
+        for a, b in tramos:
+            if a <= t <= b:
+                fin_de[c] = b
+                break
+
+    u = d[d['contactNumber'].isin(alta.index)].copy()
+    u['_alta'] = u['contactNumber'].map(alta)
+    u['_d'] = (pd.to_datetime(u['createdAt_dt']) - u['_alta']).dt.days
+    primera = set(u.sort_values('createdAt_dt').groupby('contactNumber')[COL_ID].first())
+    u = u[(u['_d'] >= 0) & (~u[COL_ID].isin(primera))]
+    u['_sem'] = u['_d'] // 7
+    por = u.groupby(['contactNumber', '_sem'])[COL_ID].nunique()
+
+    semanal_maduro = base_madura * 7
+    rng = np.random.default_rng(seed)       # fijo: si no, la banda cambia en cada recarga
+    filas = []
+    for s in range(semanas_max + 1):
+        elegibles = [c for c, t in alta.items()
+                     if c in fin_de and t + pd.Timedelta(weeks=s + 1) <= fin_de[c]]
+        if len(elegibles) < min_altas:
+            break
+        v = np.array([float(por.get((c, s), 0)) for c in elegibles])
+        bs = np.array([rng.choice(v, len(v), replace=True).mean() for _ in range(800)])
+        filas.append({
+            'semana': s, 'n': len(elegibles), 'chats': int(v.sum()),
+            'tasa': v.mean(), 'ratio': v.mean() / semanal_maduro,
+            'lo': np.percentile(bs, 2.5) / semanal_maduro,
+            'hi': np.percentile(bs, 97.5) / semanal_maduro,
+        })
+    return pd.DataFrame(filas)
+
+def semana_de_madurez(curva):
+    """Primera semana en la que el intervalo de confianza ya contiene el nivel
+    maduro: desde ahí el cliente nuevo deja de distinguirse estadísticamente de
+    cualquier otro. Es una respuesta más honesta que «cuando la línea cruza 1»,
+    que con pocos casos cruza por azar."""
+    if curva.empty:
+        return None
+    for _, r in curva.iterrows():
+        if r['lo'] <= 1.0 <= r['hi']:
+            return int(r['semana'])
+    return None
+
+def clientes_sin_retorno(d, ventana_dias=21):
+    """Proporción de altas que no volvieron a consultar en la ventana."""
+    alta, _ = cohorte_clientes_nuevos(d, ventana_dias)
+    if len(alta) < 8:
+        return None, 0
+    u = d[d['contactNumber'].isin(alta.index)].copy()
+    u['_alta'] = u['contactNumber'].map(alta)
+    u['_d'] = (pd.to_datetime(u['createdAt_dt']) - u['_alta']).dt.days
+    primera = set(u.sort_values('createdAt_dt').groupby('contactNumber')[COL_ID].first())
+    u = u[(u['_d'] >= 0) & (u['_d'] <= ventana_dias) & (~u[COL_ID].isin(primera))]
+    volvieron = u['contactNumber'].nunique()
+    return (len(alta) - volvieron) / len(alta), len(alta)
+
+def fig_curva_aprendizaje(curva, para_pdf=False):
+    """Cuántas veces más que un cliente maduro consulta un cliente nuevo, semana
+    a semana desde su alta, hasta que la diferencia desaparece."""
+    if curva.empty:
+        return None
+    x = curva['semana'].tolist()
+    mad = semana_de_madurez(curva)
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=x + x[::-1], y=curva['hi'].tolist() + curva['lo'].tolist()[::-1],
+        fill='toself', fillcolor='rgba(21,115,71,0.18)', mode='lines',
+        line=dict(width=0), name='Margen de confianza del promedio', hoverinfo='skip'))
+    # Nivel del cliente maduro: la referencia contra la que se mide todo.
+    fig.add_hline(y=1.0, line=dict(color='#C9A227', width=2.5, dash='dash'))
+    fig.add_annotation(x=0.0, xref='paper', y=1.0, text="<b>Nivel de cliente maduro</b>",
+                       showarrow=False, xanchor='left', yanchor='bottom',
+                       xshift=4, yshift=4, font=dict(size=11.5, color='#A8861F'))
+    if mad is not None:
+        # Una línea en el corte, no una franja: sombrear desde la semana 1 teñía
+        # siete octavos del gráfico y lo dejaba lavado sin agregar información.
+        fig.add_vline(x=mad - 0.5, line=dict(color='#A8861F', width=1.6, dash='dot'))
+        fig.add_annotation(x=mad - 0.5, y=1.0, yref='paper', yanchor='top', yshift=-6,
+                           text=f"<b>desde la semana {mad}</b><br>"
+                                "<span style='font-size:10px'>indistinguible de "
+                                "un cliente maduro</span>",
+                           showarrow=False, xanchor='left', xshift=7, align='left',
+                           font=dict(size=11, color='#A8861F'))
+    fig.add_trace(go.Scatter(
+        x=x, y=curva['ratio'], mode='lines+markers+text', name='Cliente nuevo',
+        line=dict(color='#0F5132', width=3.4),
+        marker=dict(size=9, color='#0F5132', line=dict(color='#FFFFFF', width=2)),
+        text=[f"<b>{v:.2f}x</b>" for v in curva['ratio']], textposition='top center',
+        textfont=dict(size=11.5 if para_pdf else 10.5, color='#0F5132'),
+        hovertemplate="semana %{x}<br>%{y:.2f} veces un cliente maduro<extra></extra>"))
+    # Cuántas altas sostienen cada punto: sin esto, la cola se lee como si valiera
+    # lo mismo que el arranque.
+    for _, r in curva.iterrows():
+        fig.add_annotation(x=r['semana'], y=0, yref='paper', yshift=-26,
+                           text=f"n={int(r['n'])}", showarrow=False,
+                           font=dict(size=9.5, color='#8A9A93'))
+
+    tope = max(curva['hi'].max(), curva['ratio'].max(), 1.0) * 1.22
+    sub = (f"Desde la <b>semana {mad}</b> el margen de confianza ya contiene el nivel "
+           f"maduro: a partir de ahí un cliente nuevo no se distingue de cualquier otro."
+           if mad is not None else
+           "Dentro del rango observable todavía no alcanza el nivel de un cliente maduro.")
+    fig.update_layout(
+        height=480,
+        title=dict(text="<b>Cuánto más consulta un cliente nuevo, semana a semana</b>"
+                        f"<br><span style='font-size:12.5px;color:#8A9A93'>Ritmo de cada "
+                        f"semana desde el alta, medido en veces el ritmo de un cliente ya "
+                        f"instalado. {sub}<br>La sombra es el margen de confianza del "
+                        f"promedio, no la dispersión entre clientes: se ensancha sola "
+                        f"cuando quedan pocas altas con esa antigüedad cumplida.</span>",
+                   font=dict(color='#0F5132', size=19), x=0.01, xanchor='left'),
+        xaxis=dict(title="Semanas desde el alta", dtick=1, showgrid=True,
+                   gridcolor='#EEF3F0', zeroline=False,
+                   range=[-0.45, max(x) + 0.45]),
+        yaxis=dict(title="Veces el ritmo de un cliente maduro", showgrid=True,
+                   gridcolor='#EEF3F0', zeroline=False, range=[0, tope],
+                   ticksuffix='x'),
+        legend=dict(orientation='h', yanchor='top', y=-0.22, xanchor='center', x=0.5,
+                    font=dict(size=11)),
+        margin=dict(t=128, b=108, l=75, r=35), hovermode='x unified',
+        paper_bgcolor='#FFFFFF' if para_pdf else 'rgba(0,0,0,0)',
+        plot_bgcolor='rgba(0,0,0,0)',
+        font=dict(family='Inter, Segoe UI, sans-serif', color='#1A252C', size=12))
+    return fig
+
+def ritmo_cliente_maduro(d, dias_min=14):
+    """Consultas por cliente y por día de un cliente ya instalado. Es la línea
+    contra la cual se mide si un cliente nuevo ya se normalizó.
+
+    Dos definiciones, de mejor a peor, porque la primera no siempre se puede:
+
+    1. Quienes ya existían ANTES del último tramo continuo de datos. Es la más
+       limpia: son clientes con antigüedad comprobada.
+    2. Si los datos tienen un solo tramo —no hay «antes»—, todos los contactos
+       del tramo salvo las altas recientes. Menos preciso, porque adentro puede
+       quedar algún cliente de meses anteriores que no está marcado, pero es
+       preferible a no poder dibujar la curva.
+    """
+    if d.empty:
+        return None
+    tramos = tramos_continuos(d)
+    if not tramos:
+        return None
+    ini, fin = tramos[-1]
+    dias = (fin - ini).days
+    if dias < dias_min:
+        return None
+    reciente = d[pd.to_datetime(d['createdAt_dt']) >= ini]
+
+    previos = set(d[pd.to_datetime(d['createdAt_dt']) < ini]['contactNumber'])
+    if len(previos) >= 20:
+        sub = reciente[reciente['contactNumber'].isin(previos)]
+        return sub[COL_ID].nunique() / len(previos) / max(dias, 1)
+
+    # Respaldo: todos menos las altas del propio tramo.
+    nuevos = set(reciente[reciente['isNewContact'] == True]['contactNumber'])
+    maduros = set(reciente['contactNumber']) - nuevos
+    if len(maduros) < 20:
+        return None
+    sub = reciente[reciente['contactNumber'].isin(maduros)]
+    return sub[COL_ID].nunique() / len(maduros) / max(dias, 1)
+
 def tabla_metricas_meses(matriz, mes, parciales=None):
     """Matriz indicador × mes, con el mes elegido marcado y el promedio al final.
 
@@ -4082,6 +4320,94 @@ with tab_ase:
             st.caption(f"Se etiquetan los {top_n} asesores de mayor volumen de cada mes. "
                        "El resto de las porciones conserva su color y su altura; el detalle "
                        "aparece al pasar el cursor.")
+
+    # =======================================================
+    # CURVA DE APRENDIZAJE DE LOS CLIENTES NUEVOS
+    # =======================================================
+    # El histórico completo, no el filtrado por período: la curva necesita seguir
+    # a cada alta durante semanas después del mes en que entró.
+    base_hist = df_raw[df_raw['conexion'] == linea_pri]
+    ritmo_mad = ritmo_cliente_maduro(base_hist)
+    altas_marcadas, _descartadas = cohorte_clientes_nuevos(base_hist, 0)
+    if len(altas_marcadas) >= 8:
+        divider()
+        section_header(
+            "CLIENTES NUEVOS", "Cuánto Tarda un Cliente en Encontrar su Ritmo",
+            subtitle="Cuántas consultas genera un cliente recién dado de alta, día a día, "
+                     "y cuánto tarda en consultar como cualquier otro. Define cuánta "
+                     "capacidad consume cada alta, que es lo que permite planificar "
+                     "dotación contra objetivos de venta.")
+
+        piso = st.select_slider(
+            "Mínimo de altas para dibujar una semana:", options=[8, 10, 15, 20, 30],
+            value=10, key="piso_curva",
+            help="La curva avanza mientras haya al menos esta cantidad de altas con esa "
+                 "antigüedad cumplida dentro de datos sin huecos. Con un piso más bajo "
+                 "llega más lejos, pero las últimas semanas descansan en poca evidencia.")
+
+        curva = curva_relativa_semanal(base_hist, ritmo_mad, min_altas=piso)
+        fig_curva = fig_curva_aprendizaje(curva)
+
+        if fig_curva is None:
+            st.info(
+                "Todavía no hay suficientes altas con seguimiento dentro de un tramo de "
+                "datos sin huecos. Bajá el piso, o sumá a Drive los meses que falten: "
+                "un alta solo cuenta si la semana que se le mide cae entera dentro de "
+                "un tramo continuo.", icon="📅")
+        else:
+            mad_sem = semana_de_madurez(curva)
+            sin_vuelta, n_v = clientes_sin_retorno(base_hist, 21)
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Altas en la semana 0", f"{int(curva['n'].iloc[0]):,}",
+                      help="Contactos marcados por el CRM como nuevos. La cohorte se achica "
+                           "en las semanas siguientes: n está escrito debajo de cada punto.")
+            k2.metric("Pico de la primera semana", f"{curva['ratio'].iloc[0]:.2f}x",
+                      help="Veces el ritmo de un cliente ya instalado.")
+            k3.metric("Se vuelve indistinguible",
+                      f"semana {mad_sem}" if mad_sem is not None else "fuera de rango",
+                      help="Primera semana en la que el margen de confianza ya contiene el "
+                           "nivel maduro.")
+            k4.metric("No vuelven a consultar",
+                      f"{sin_vuelta*100:.0f}%" if sin_vuelta is not None else "s/d",
+                      help="Altas que tras la conversación inicial no escribieron más en "
+                           "sus primeros 21 días.")
+
+            grafico(fig_curva, "Curva de aprendizaje", "asesores")
+
+            if mad_sem is not None:
+                extra = curva[curva['semana'] < mad_sem]['ratio'].sub(1).clip(lower=0).sum()
+                st.success(
+                    f"**Todo el exceso está en las primeras {mad_sem} semana(s).** El pico "
+                    f"es de {curva['ratio'].iloc[0]:.1f} veces el ritmo normal y se "
+                    f"desinfla rápido: desde la semana {mad_sem} el margen de confianza ya "
+                    f"contiene el nivel maduro, o sea que la diferencia deja de ser "
+                    f"distinguible. En total, cada alta genera alrededor de "
+                    f"**{extra * ritmo_mad * 7:.1f} consultas de más** que un cliente ya "
+                    f"instalado durante su arranque.", icon="📈")
+
+            avisos = []
+            flojas = curva[curva['n'] < 25]
+            if not flojas.empty:
+                avisos.append(
+                    f"Desde la **semana {int(flojas['semana'].iloc[0])}** la curva se apoya "
+                    f"en menos de 25 altas y la banda se ensancha: ahí el promedio es "
+                    "orientativo. El `n` de cada punto está escrito abajo.")
+            marcados_tot = int((base_hist['isNewContact'] == True).sum())
+            contactos_tot = base_hist['contactNumber'].nunique()
+            if marcados_tot < contactos_tot * 0.3:
+                avisos.append(
+                    f"El CRM marca como contacto nuevo a **{marcados_tot} de "
+                    f"{contactos_tot:,}** contactos. El campo es confiable cuando está "
+                    "—una sola marca por contacto y siempre en su primera conversación— "
+                    "pero no se puede verificar que esa muestra represente a todas las altas.")
+            tr = tramos_continuos(base_hist)
+            if len(tr) > 1:
+                avisos.append(
+                    f"Los datos tienen **{len(tr)} tramos separados** por huecos de "
+                    "calendario. Una semana solo se cuenta si cae entera dentro de un "
+                    "tramo, así que llenar los meses faltantes en Drive alarga la curva.")
+            for a in avisos:
+                st.caption("⚠️ " + a)
 
     divider()
 
