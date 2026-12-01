@@ -2641,6 +2641,132 @@ def fig_evolucion_por_asesor(d_linea, mes, periodos_orden, para_pdf=False):
     return fig
 
 # -----------------------------------------------------------
+# DESCARGABLES EN EXCEL
+# -----------------------------------------------------------
+# Las dos tablas comerciales que se miran para trabajar -- a quiénes se
+# reasignó y qué se vendió -- se exportan con el mismo armador, así los dos
+# archivos salen con la misma forma y una sola función que mantener.
+from openpyxl.styles import Font, PatternFill, Alignment
+
+
+def a_excel(hojas):
+    """Arma un .xlsx en memoria a partir de {nombre_de_hoja: DataFrame}.
+
+    Pensado para que el archivo se pueda usar apenas se abre: encabezado con el
+    color de la marca, primera fila fijada, autofiltro y columnas al ancho del
+    contenido. Las fechas van como texto ya formateado para que Excel no las
+    reinterprete según la configuración regional de cada máquina.
+    """
+    buf = io.BytesIO()
+    relleno = PatternFill('solid', fgColor='0F5132')
+    with pd.ExcelWriter(buf, engine='openpyxl') as w:
+        for nombre, dfh in hojas.items():
+            if dfh is None or dfh.empty:
+                dfh = pd.DataFrame({'Sin datos': ['No hay filas para los filtros elegidos']})
+            hoja = str(nombre)[:31]            # Excel no admite nombres más largos
+            dfh.to_excel(w, sheet_name=hoja, index=False)
+            ws = w.sheets[hoja]
+            for celda in ws[1]:
+                celda.font = Font(color='FFFFFF', bold=True, size=11)
+                celda.fill = relleno
+                celda.alignment = Alignment(vertical='center', wrap_text=True)
+            ws.freeze_panes = 'A2'
+            ws.auto_filter.ref = ws.dimensions
+            for col in ws.columns:
+                largo = max((len(str(c.value)) for c in col if c.value is not None), default=10)
+                ws.column_dimensions[col[0].column_letter].width = min(max(largo + 3, 12), 46)
+            ws.row_dimensions[1].height = 24
+    buf.seek(0)
+    return buf.getvalue()
+
+
+def _fecha_txt(serie, fmt='%d/%m/%Y %H:%M'):
+    """Fecha como texto: Excel no la reinterpreta según la región de la máquina."""
+    return pd.to_datetime(serie, errors='coerce').dt.strftime(fmt).fillna('—')
+
+
+def _tel_txt(serie):
+    """El teléfono como texto limpio.
+
+    En el Excel del CRM el número viene como float, así que un `astype(str)`
+    directo deja «5492215380597.0» y eso no se puede ni buscar ni copiar al
+    WhatsApp. Se saca el decimal y se fuerza texto para que Excel no lo
+    convierta a notación científica al abrirlo.
+    """
+    return (serie.astype(str).str.strip()
+            .str.replace(r'\.0$', '', regex=True)
+            .replace({'nan': '—', 'None': '—', '': '—'}))
+
+
+def _demora_txt(horas):
+    return horas.map(lambda h: '—' if pd.isna(h) else
+                     (f"{h:.0f} h" if h < 48 else f"{h / 24:.0f} días"))
+
+
+def tablas_reasignaciones(reas):
+    """Las reasignaciones: una hoja con el detalle y otra con el resumen.
+
+    Es la misma tabla que se ve en pantalla, con dos columnas más que ahí no
+    entran (el teléfono y la fecha exacta en que el lead apareció en la mesa)
+    porque en el Excel sí sirven para buscar y para cruzar con el broker.
+    """
+    if reas.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    d = reas.sort_values('Primer Chat', ascending=False)
+    det = pd.DataFrame({
+        'Lead': d['contactName'],
+        'Teléfono': _tel_txt(d['contactNumber']),
+        'Monto': d['Monto'],
+        'Broker': d['Broker'],
+        'Atendió en comercial': d['Asesor'].fillna('Sin asignar'),
+        'Primer mensaje': _fecha_txt(d['Primer Chat']),
+        'Apareció en la mesa': _fecha_txt(d['Fecha Desenlace']),
+        'Demora a la mesa': _demora_txt(d['Horas a Derivación']),
+        'Horas a la mesa': d['Horas a Derivación'].round(1),
+        'Chats': d['Conversaciones'],
+        'Etiquetas': d['Etiquetas'],
+    })
+    res = (d.groupby(['Monto', 'Broker']).size().reset_index(name='Reasignaciones')
+           .sort_values('Reasignaciones', ascending=False))
+    res['% de la selección'] = (res['Reasignaciones'] / len(d) * 100).round(1)
+    return det, res
+
+
+def tablas_ganados(leads):
+    """Lo que cerró el comercial: membresías y consultorías, con su perfil.
+
+    Deja afuera las reasignaciones a propósito: son el otro negocio, tienen su
+    propio descargable y sus propias columnas.
+    """
+    if leads.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    g = leads[leads['Desenlace'].isin([DES_MEMBRESIA, DES_CONSULTORIA])]
+    if g.empty:
+        return pd.DataFrame(), pd.DataFrame()
+    g = g.sort_values('Primer Chat', ascending=False)
+    det = pd.DataFrame({
+        'Cliente': g['contactName'],
+        'Teléfono': _tel_txt(g['contactNumber']),
+        'Qué contrató': g['Desenlace'],
+        'Cerró': g['Asesor'].fillna('Sin asignar'),
+        'Primer mensaje': _fecha_txt(g['Primer Chat']),
+        'Fecha del cierre': _fecha_txt(g['Fecha Desenlace']),
+        'Demora al cierre': _demora_txt(g['Horas a Desenlace']),
+        'Horas al cierre': g['Horas a Desenlace'].round(1),
+        'FRT (min laborales)': g['FRT_min'].round(0),
+        'Chats': g['Conversaciones'],
+        'Monto declarado': g['Monto'],
+        'Broker': g['Broker'],
+        'Etiquetas': g['Etiquetas'],
+    })
+    res = (g.groupby(['Desenlace', 'Asesor'], dropna=False).size()
+           .reset_index(name='Ventas').sort_values('Ventas', ascending=False))
+    res['Asesor'] = res['Asesor'].fillna('Sin asignar')
+    res = res.rename(columns={'Desenlace': 'Qué contrató', 'Asesor': 'Cerró'})
+    return det, res
+
+
+# -----------------------------------------------------------
 # CURVA DE APRENDIZAJE DE LOS CLIENTES NUEVOS
 # -----------------------------------------------------------
 def tramos_continuos(d, corte_dias=4):
@@ -2808,10 +2934,13 @@ def fig_curva_aprendizaje(curva, para_pdf=False):
         hovertemplate="semana %{x}<br>%{y:.2f} veces un cliente maduro<extra></extra>"))
     # Cuántas altas sostienen cada punto: sin esto, la cola se lee como si valiera
     # lo mismo que el arranque.
+    # En papel las etiquetas del eje son más grandes y el «n=» se les montaba
+    # encima: se baja un poco más cuando la figura va al PDF.
     for _, r in curva.iterrows():
-        fig.add_annotation(x=r['semana'], y=0, yref='paper', yshift=-26,
+        fig.add_annotation(x=r['semana'], y=0, yref='paper',
+                           yshift=-38 if para_pdf else -26,
                            text=f"n={int(r['n'])}", showarrow=False,
-                           font=dict(size=9.5, color='#8A9A93'))
+                           font=dict(size=11 if para_pdf else 9.5, color='#8A9A93'))
 
     tope = max(curva['hi'].max(), curva['ratio'].max(), 1.0) * 1.22
     sub = (f"Desde la <b>semana {mad}</b> el margen de confianza ya contiene el nivel "
@@ -3367,18 +3496,33 @@ def figuras_comercial(d, linea, df_historia):
     f.update_layout(xaxis=dict(visible=False, range=[0, amax * 1.02]),
                     yaxis=dict(showgrid=False, tickfont=dict(color='#0F5132', size=15),
                                categoryorder='array', categoryarray=ys))
-    for fila, cant, txt, col, desp in [
-            ('2 · Leads reales', n_cli, 'ya eran clientes', '#8A6D00', 6),
-            ('3 · Leads ganados', n_leads - ganados, 'sin cerrar todavía', '#7A867F', -6)]:
-        if cant:
-            f.add_annotation(xref='paper', x=1.015, y=fila, xanchor='left', yanchor='middle',
-                             text=f"<b>−{cant}</b> {txt}", yshift=desp,
-                             showarrow=False, align='left', font=dict(color=col, size=13))
+    # Las tres filas del embudo quedan a pocos puntos una de otra, así que cada
+    # anotación se ancla hacia el lado libre: la de arriba crece hacia arriba y la
+    # de abajo hacia abajo. Centradas se pisaban entre sí.
+    if n_cli:
+        f.add_annotation(xref='paper', x=1.015, y='2 · Leads reales', xanchor='left',
+                         yanchor='bottom', yshift=2, text=f"<b>−{n_cli}</b> ya eran clientes",
+                         showarrow=False, align='left', font=dict(color='#8A6D00', size=13))
+    # El total de los tres grupos sobre los leads reales: es el número que dice si
+    # el embudo funciona, y los segmentos solos obligan a sumarlo de memoria. Va
+    # en el MISMO bloque que lo que se cae, porque son dos anotaciones sobre la
+    # misma fila y por separado se pisaban.
+    if n_leads:
+        pend_txt = (f"<br><span style='font-size:11.5px;color:#7A867F'>−"
+                    f"{n_leads - ganados} sin cerrar todavía</span>"
+                    if n_leads - ganados else "")
+        f.add_annotation(xref='paper', x=1.015, y='3 · Leads ganados', xanchor='left',
+                         yanchor='top', yshift=-2, showarrow=False, align='left',
+                         text=f"<b>{ganados} ganados · {ganados/n_leads*100:.1f}%</b><br>"
+                              f"<span style='font-size:11.5px;color:#5B6E67'>de los "
+                              f"{n_leads} leads reales</span>{pend_txt}",
+                         font=dict(color='#0F5132', size=14))
     f.update_layout(margin=dict(t=64, b=160, l=230, r=170))
     items.append(_item("Del primer mensaje a la venta",
                        "Tres escalones: todo lo que entró, lo que era lead de verdad y lo que se ganó. "
                        "El último se abre en las tres formas de ganarlo — membresía, consultoría o "
-                       "derivación a un asesor. A la derecha, lo que se cae en cada paso.", f, ratio=0.235))
+                       "derivación a un asesor. A la derecha, lo que se cae en cada paso y, sobre el "
+                       "último escalón, la conversión total sobre los leads reales.", f, ratio=0.235))
 
     # Conciliación
     cats = [(DES_MEMBRESIA, n_mem), (DES_CONSULTORIA, n_con), (DES_DERIVADO, n_der),
@@ -3493,6 +3637,87 @@ def figuras_comercial(d, linea, df_historia):
                       'FRT_Mediano': 'FRT med.', 'FRT_p90': 'FRT p90', 'Membresias': 'Memb.',
                       'Consultorias': 'Consult.', 'No_Califica': 'No aplica',
                       'En_Proceso': 'En proceso', 'Sin_Definir': 'Sin definir'})})
+
+    items += items_curva_aprendizaje(df_historia)
+    return items
+
+
+def items_curva_aprendizaje(df_historia):
+    """La curva de aprendizaje, lista para el PDF.
+
+    Va en el reporte comercial porque es el dato que le pone precio a una venta:
+    cada alta que firma el comercial consume capacidad de la mesa durante sus
+    primeras semanas, y esto dice cuánta y por cuánto tiempo. El cálculo, en
+    cambio, sale de la línea de asesores, que es donde el cliente nuevo
+    efectivamente consulta: el comercial no vuelve a verlo después del cierre.
+    """
+    items = []
+    if df_historia.empty:
+        return items
+    linea_pri = detectar_linea_principal(df_historia)
+    base = df_historia[df_historia['conexion'] == linea_pri]
+    if base.empty:
+        return items
+
+    ritmo = ritmo_cliente_maduro(base)
+    if ritmo is None or not ritmo:
+        return items
+    altas, _ = cohorte_clientes_nuevos(base, 0)
+    if len(altas) < 8:
+        return items
+
+    curva = curva_relativa_semanal(base, ritmo, min_altas=10)
+    f = fig_curva_aprendizaje(curva, para_pdf=True)
+    if f is None:
+        return items
+
+    mad = semana_de_madurez(curva)
+    sin_vuelta, _n_v = clientes_sin_retorno(base, 21)
+    pico = curva['ratio'].iloc[0]
+    exceso = (curva[curva['semana'] < mad]['ratio'].sub(1).clip(lower=0).sum() * ritmo * 7
+              if mad is not None else None)
+
+    # Tipografía de impresión: en pantalla se lee acercándose, en papel no.
+    f.update_layout(height=520, font=dict(size=14),
+                    margin=dict(t=132, b=112, l=82, r=40))
+    # El standoff abre lugar para la fila de «n=»: sin esto el título del eje le
+    # cae justo encima y en el PDF no hay cómo correrlo con el mouse.
+    f.update_xaxes(title_font=dict(color='#3F4F49', size=14), title_standoff=42,
+                   tickfont=dict(color='#4A5D57', size=13))
+    f.update_yaxes(title_font=dict(color='#3F4F49', size=14),
+                   tickfont=dict(color='#4A5D57', size=13))
+
+    items.append({'tipo': 'kpis', 'titulo': "Cuánto cuesta atender un cliente nuevo",
+                  'desc': "Medido sobre la línea de asesores, que es donde el cliente nuevo "
+                          "consulta después del cierre. Cada número está en veces el ritmo "
+                          "de un cliente ya instalado, así que no depende del volumen del "
+                          "mes y se puede comparar entre períodos.",
+                  'obj': [("Altas seguidas", f"{int(curva['n'].iloc[0]):,}"),
+                          ("Pico de la primera semana", f"{pico:.2f}x"),
+                          ("Se vuelve indistinguible",
+                           f"semana {mad}" if mad is not None else "fuera de rango"),
+                          ("Consultas extra por alta",
+                           f"{exceso:.1f}" if exceso is not None else "s/d"),
+                          ("Ritmo del cliente maduro", f"{ritmo*7:.2f} /sem"),
+                          ("No vuelven a consultar",
+                           f"{sin_vuelta*100:.0f}%" if sin_vuelta is not None else "s/d")]})
+
+    cierre = (f"Todo el exceso se concentra en las primeras {mad} semana(s): a partir de ahí "
+              f"el margen de confianza ya contiene el nivel maduro y la diferencia deja de "
+              f"ser distinguible. Cada alta genera alrededor de {exceso:.1f} consultas de "
+              f"más que un cliente instalado durante su arranque."
+              if mad is not None else
+              "Dentro del rango observable la cohorte todavía no baja al nivel de un cliente "
+              "maduro: el arranque dura más que las semanas que alcanzan los datos.")
+    items.append(_item(
+        "Curva de aprendizaje de los clientes nuevos",
+        f"Cuántas consultas genera un cliente recién dado de alta en cada una de sus "
+        f"primeras semanas, en veces el ritmo de un cliente ya instalado. El pico es de "
+        f"{pico:.2f}x. {cierre} El «n» debajo de cada punto es la cantidad de altas que "
+        f"sostienen esa semana: donde cae, la banda se ensancha sola y el promedio pasa a "
+        f"ser orientativo. Un alta solo entra si su semana cae entera dentro de un tramo "
+        f"de datos sin huecos, de modo que un mes faltante en Drive no aplana la curva.",
+        f, ratio=0.40))
     return items
 
 
@@ -4800,14 +5025,26 @@ with tab_com:
             # Las anotaciones van FUERA del área del gráfico (xref paper), con margen
             # derecho reservado: antes se escribían en coordenadas de dato y el texto
             # quedaba cortado contra el borde.
-            for fila, cantidad, texto, color, desp in [
-                ('2 · Leads reales', n_cliente, 'ya eran clientes', '#8A6D00', 8),
-                ('3 · Leads ganados', pendientes, 'sin cerrar todavía', '#7A867F', -8)]:
-                if cantidad:
-                    fig_emb.add_annotation(
-                        xref='paper', x=1.015, y=fila, xanchor='left', yanchor='middle',
-                        text=f"<b>−{cantidad}</b> {texto}", yshift=desp,
-                        showarrow=False, align='left', font=dict(color=color, size=14))
+            if n_cliente:
+                fig_emb.add_annotation(
+                    xref='paper', x=1.015, y='2 · Leads reales', xanchor='left',
+                    yanchor='bottom', yshift=2, text=f"<b>−{n_cliente}</b> ya eran clientes",
+                    showarrow=False, align='left', font=dict(color='#8A6D00', size=14))
+            # El total de los tres grupos sobre los leads reales. Los segmentos ya
+            # muestran su porcentaje por separado, pero el número que define si el
+            # embudo funciona es la suma, y hasta ahora había que calcularla a mano.
+            # Va junto con lo que se cae, en un solo bloque: son dos textos sobre la
+            # misma fila y por separado se superponían.
+            if n_leads:
+                txt_pend = (f"<br><span style='font-size:12px;color:#7A867F'>−{pendientes} "
+                            f"sin cerrar todavía</span>" if pendientes else "")
+                fig_emb.add_annotation(
+                    xref='paper', x=1.015, y='3 · Leads ganados', xanchor='left',
+                    yanchor='top', yshift=-2, showarrow=False, align='left',
+                    text=f"<b>{n_ganados} ganados · {conversion:.1f}%</b><br>"
+                         f"<span style='font-size:12px;color:#5B6E67'>de los "
+                         f"{n_leads} leads reales</span>{txt_pend}",
+                    font=dict(color='#0F5132', size=15))
             grafico(fig_emb, 'Embudo comercial', 'comercial')
 
             k = st.columns(5)
@@ -4839,6 +5076,23 @@ with tab_com:
                          help="Decidido que no: mostraron interés pero no llegan a los mínimos.")
             k2[4].metric("FRT p90", f"{nuevos['FRT_min'].quantile(0.9):.0f} min" if nuevos['FRT_min'].notna().any() else "s/d",
                          help="El 10% peor atendido de los leads espera al menos esto, en minutos de jornada laboral.")
+
+            # Las ventas cerradas, nombre por nombre y en Excel. Los dos números de
+            # arriba dicen cuántas fueron; esto dice quiénes son, que es lo que se
+            # necesita para ir a buscarlas.
+            det_gan, res_gan = tablas_ganados(nuevos)
+            if not det_gan.empty:
+                st.download_button(
+                    f"⬇ Descargar las {len(det_gan)} membresías y consultorías ganadas en Excel",
+                    data=a_excel({'Ganadas': det_gan, 'Resumen': res_gan}),
+                    file_name=f"ganadas_{len(det_gan)}_"
+                              f"{datetime.now():%Y-%m-%d}.xlsx",
+                    mime="application/vnd.openxmlformats-officedocument."
+                         "spreadsheetml.sheet",
+                    key="dl_ganados",
+                    help="Cada venta con quién la cerró, cuánto tardó desde el primer "
+                         "mensaje y el perfil cargado. Los derivados a la mesa van en el "
+                         "descargable de reasignaciones, más abajo.")
 
             # ---- Conciliación: los leads reales desglosados al 100%.
             # Es la auditoría del embudo. Si todo está etiquetado, "Sin definir" debe
@@ -5299,6 +5553,21 @@ with tab_com:
                                 'contactName': 'Lead', 'Asesor': 'Atendió en comercial',
                                 'Conversaciones': 'Chats'}),
                         hide_index=True, **ANCHO)
+
+                    # El Excel baja la selección que está a la vista, con los dos
+                    # filtros aplicados: si alguien filtró por tramo alto y Balanz,
+                    # el archivo trae eso y no la tabla entera.
+                    det_x, res_x = tablas_reasignaciones(sel)
+                    st.download_button(
+                        "⬇ Descargar estas reasignaciones en Excel",
+                        data=a_excel({'Reasignaciones': det_x, 'Resumen': res_x}),
+                        file_name=f"reasignaciones_{len(sel)}_leads_"
+                                  f"{datetime.now():%Y-%m-%d}.xlsx",
+                        mime="application/vnd.openxmlformats-officedocument."
+                             "spreadsheetml.sheet",
+                        key="dl_reas",
+                        help="Dos hojas: el detalle lead por lead y un resumen por "
+                             "tramo de patrimonio y broker. Baja lo que esté filtrado.")
 
             divider()
 
